@@ -11,3 +11,5 @@ openpyxl
 unstructured
 python-pptx
 networkx
+plotly
+pandas

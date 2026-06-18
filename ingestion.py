@@ -1,0 +1,269 @@
+"""
+ingestion.py
+────────────
+Handles all document loading, PPTX parsing, ChromaDB indexing, and RAG
+initialisation. Importable by any entry-point (Streamlit, CLI, etc.).
+"""
+
+import os
+import re
+import shutil
+import hashlib
+import json
+
+import streamlit as st
+from dotenv import load_dotenv
+from langchain_community.document_loaders import DirectoryLoader, UnstructuredFileLoader
+from langchain_core.documents import Document
+from pptx import Presentation
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_community.vectorstores import Chroma
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+load_dotenv()
+
+# ── Data directory ────────────────────────────────────────────────────────────
+DATA_DIR = "./dummy_data"
+
+# ── Chunking configuration ────────────────────────────────────────────────────
+DENSE_SLIDE_THRESHOLD = 500   # characters
+CHUNK_SIZE             = 400  # target sub-chunk size (characters)
+CHUNK_OVERLAP          = 80   # overlap so sentence boundaries are never lost
+
+# ── ChromaDB paths ────────────────────────────────────────────────────────────
+CHROMA_DIR    = "./chroma_db"
+FINGERPRINT_F = os.path.join(CHROMA_DIR, ".fingerprint.json")
+
+
+# ── Client classification (auto-discovered from top-level folders) ────────────
+
+def _folder_to_label(folder_name: str) -> str:
+    """Convert a top-level data folder name to a clean display label."""
+    label = folder_name.replace("_", " ").strip()
+    label = re.sub(r'\bRD\b', 'R&D', label)
+    return label
+
+
+def _build_client_labels(data_dir: str) -> dict[str, str]:
+    """Scan top-level subdirectories of data_dir → {path_fragment: display_label}."""
+    labels: dict[str, str] = {}
+    if not os.path.isdir(data_dir):
+        return labels
+    for entry in sorted(os.scandir(data_dir), key=lambda e: e.name.lower()):
+        if entry.is_dir() and not entry.name.startswith("."):
+            labels[entry.name.lower()] = _folder_to_label(entry.name)
+    return labels
+
+
+CLIENT_LABELS: dict[str, str] = _build_client_labels(DATA_DIR)
+
+
+def classify_client(path: str) -> str:
+    p = path.lower().replace("\\", "/")
+    for key, label in CLIENT_LABELS.items():
+        if key in p:
+            return label
+    return "Other"
+
+
+# ── PPTX helpers ──────────────────────────────────────────────────────────────
+
+def _extract_table_as_text(table) -> str:
+    rows = []
+    for row in table.rows:
+        cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
+        rows.append(" | ".join(cells))
+    if not rows:
+        return ""
+    header = rows[0]
+    separator = " | ".join(["---"] * len(table.columns))
+    body = "\n".join(rows[1:])
+    return f"{header}\n{separator}\n{body}".strip()
+
+
+def _shapes_in_reading_order(slide):
+    return sorted(
+        slide.shapes,
+        key=lambda s: (s.top if s.top is not None else 0,
+                       s.left if s.left is not None else 0),
+    )
+
+
+def load_pptx_documents(data_dir: str) -> list:
+    """
+    Hybrid recursive chunking strategy:
+    - Every slide's shapes are extracted in reading order (top→left→right).
+    - Slides whose text is SHORT (≤ DENSE_SLIDE_THRESHOLD chars) → 1 Document.
+    - Slides whose text is LONG (> DENSE_SLIDE_THRESHOLD chars) → split into
+      multiple sub-chunks using RecursiveCharacterTextSplitter with overlap,
+      respecting paragraph/bullet boundaries before falling back to spaces.
+    - Every chunk is prefixed with a context anchor:
+        [Presentation: <filename> | Slide <N>: <title>]
+      so that even a retrieved fragment always carries its origin context.
+    """
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=CHUNK_SIZE,
+        chunk_overlap=CHUNK_OVERLAP,
+        separators=["\n\n", "\n", "  ", " "],
+    )
+
+    pptx_docs = []
+    for root, _, files in os.walk(data_dir):
+        for fname in files:
+            if not fname.lower().endswith(".pptx") or fname.startswith("~"):
+                continue
+            fpath = os.path.join(root, fname)
+            try:
+                prs = Presentation(fpath)
+                for slide_num, slide in enumerate(prs.slides, start=1):
+                    parts, slide_title = [], None
+
+                    for shape in _shapes_in_reading_order(slide):
+                        if shape.shape_type == MSO_SHAPE_TYPE.TABLE:
+                            t = _extract_table_as_text(shape.table)
+                            if t:
+                                parts.append(f"[Table]\n{t}")
+                        elif shape.has_text_frame:
+                            lines = []
+                            for para in shape.text_frame.paragraphs:
+                                line = para.text.strip()
+                                if not line:
+                                    continue
+                                lines.append("  " * para.level + line)
+                            block = "\n".join(lines)
+                            if block:
+                                if slide_title is None:
+                                    slide_title = lines[0]
+                                parts.append(block)
+
+                    body = "\n\n".join(parts)
+                    if slide_title and not body.startswith(slide_title):
+                        body = f"{slide_title}\n\n{body}"
+
+                    if slide.has_notes_slide:
+                        notes = slide.notes_slide.notes_text_frame.text.strip()
+                        if notes:
+                            body = f"{body}\n\nNotes: {notes}".strip()
+
+                    if not body.strip():
+                        body = f"[Slide {slide_num} of {fname} contains only images]"
+
+                    anchor = (
+                        f"[Presentation: {fname} | "
+                        f"Slide {slide_num}: {slide_title or 'Untitled'}]\n\n"
+                    )
+
+                    base_meta = {
+                        "source": fpath,
+                        "slide": slide_num,
+                        "filename": fname,
+                        "slide_title": slide_title or "",
+                        "client": classify_client(fpath),
+                    }
+
+                    if len(body) > DENSE_SLIDE_THRESHOLD:
+                        sub_chunks = splitter.split_text(body)
+                        for i, chunk in enumerate(sub_chunks):
+                            pptx_docs.append(Document(
+                                page_content=anchor + chunk,
+                                metadata={
+                                    **base_meta,
+                                    "chunk_index": i,
+                                    "total_chunks": len(sub_chunks),
+                                },
+                            ))
+                    else:
+                        pptx_docs.append(Document(
+                            page_content=anchor + body,
+                            metadata={**base_meta, "chunk_index": 0, "total_chunks": 1},
+                        ))
+
+            except Exception as exc:
+                st.warning(f"Could not load {fname}: {exc}")
+    return pptx_docs
+
+
+# ── Fingerprinting ────────────────────────────────────────────────────────────
+
+def _data_fingerprint(data_dir: str) -> str:
+    """
+    Build a hash of every file's (path, size, mtime) tuple.
+    SCHEMA_VERSION bump forces a one-time rebuild when the indexing pipeline changes.
+    """
+    SCHEMA_VERSION = "v2-client-meta"
+    entries = [f"__schema__:{SCHEMA_VERSION}"]
+    for root, _, files in os.walk(data_dir):
+        for f in sorted(files):
+            fp = os.path.join(root, f)
+            stat = os.stat(fp)
+            entries.append(f"{fp}:{stat.st_size}:{stat.st_mtime}")
+    return hashlib.md5("\n".join(entries).encode()).hexdigest()
+
+
+# ── RAG initialisation (cached across all sessions & reruns) ──────────────────
+
+@st.cache_resource(show_spinner=False)
+def initialize_rag(data_dir: str):
+    current_fp = _data_fingerprint(data_dir)
+
+    stored_fp = None
+    if os.path.exists(FINGERPRINT_F):
+        try:
+            with open(FINGERPRINT_F) as fh:
+                stored_fp = json.load(fh).get("fingerprint")
+        except Exception:
+            stored_fp = None
+
+    if stored_fp == current_fp and os.path.exists(CHROMA_DIR):
+        # ── Fast path: documents unchanged → load from disk ──────────────────
+        try:
+            embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+            vs = Chroma(persist_directory=CHROMA_DIR, embedding_function=embeddings)
+            try:
+                total = len(vs.get(include=[]).get("ids", []))
+            except Exception:
+                total = 0
+            llm = ChatGoogleGenerativeAI(
+                model="gemini-2.5-flash", temperature=0.2, streaming=True
+            )
+            return vs, llm, total, total, 0
+        except Exception as e:
+            st.warning(f"Fast-load failed ({e}). Rebuilding index…")
+
+    # ── Rebuild path: documents changed or DB stale/missing/corrupt ──────────
+    if os.path.exists(CHROMA_DIR):
+        shutil.rmtree(CHROMA_DIR)
+    os.makedirs(CHROMA_DIR, exist_ok=True)
+
+    non_pptx = []
+    try:
+        loader = DirectoryLoader(
+            data_dir, glob="**/*.*", exclude=["**/*.pptx"],
+            loader_cls=UnstructuredFileLoader,
+        )
+        non_pptx = loader.load()
+    except Exception as e:
+        st.warning(f"Non-PPTX loader skipped: {e}")
+
+    pptx_docs = load_pptx_documents(data_dir)
+    all_docs  = non_pptx + pptx_docs
+
+    for d in all_docs:
+        d.metadata["client"] = classify_client(d.metadata.get("source", ""))
+
+    embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+    vs = Chroma.from_documents(all_docs, embeddings, persist_directory=CHROMA_DIR)
+
+    try:
+        with open(FINGERPRINT_F, "w") as fh:
+            json.dump({"fingerprint": current_fp}, fh)
+    except Exception:
+        pass
+
+    llm = ChatGoogleGenerativeAI(
+        model="gemini-2.5-flash", temperature=0.2, streaming=True
+    )
+    return vs, llm, len(all_docs), len(pptx_docs), len(non_pptx)
