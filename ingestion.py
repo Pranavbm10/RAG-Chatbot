@@ -18,7 +18,7 @@ from langchain_core.documents import Document
 from pptx import Presentation
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_community.vectorstores import Chroma
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_groq import ChatGroq
 
 load_dotenv()
 
@@ -64,6 +64,34 @@ def classify_client(path: str) -> str:
         if key in p:
             return label
     return "Other"
+
+
+def classify_company(path: str, data_dir: str = DATA_DIR) -> str:
+    """Return the second-level subfolder name (company/account) for a file path."""
+    try:
+        rel = os.path.relpath(os.path.abspath(path), os.path.abspath(data_dir))
+    except ValueError:
+        return ""
+    parts = rel.replace("\\", "/").split("/")
+    return parts[1] if len(parts) >= 2 else ""
+
+
+def _build_company_to_client(data_dir: str, client_labels: dict[str, str]) -> dict[str, str]:
+    """Return {company_folder_name.lower(): client_display_label}."""
+    mapping: dict[str, str] = {}
+    if not os.path.isdir(data_dir):
+        return mapping
+    for client_entry in sorted(os.scandir(data_dir), key=lambda e: e.name.lower()):
+        if not client_entry.is_dir() or client_entry.name.startswith("."):
+            continue
+        client_label = client_labels.get(client_entry.name.lower(), client_entry.name)
+        for company_entry in sorted(os.scandir(client_entry.path), key=lambda e: e.name.lower()):
+            if company_entry.is_dir() and not company_entry.name.startswith("."):
+                mapping[company_entry.name.lower()] = client_label
+    return mapping
+
+
+COMPANY_TO_CLIENT: dict[str, str] = _build_company_to_client(DATA_DIR, CLIENT_LABELS)
 
 
 # ── PPTX helpers ──────────────────────────────────────────────────────────────
@@ -151,9 +179,11 @@ def load_pptx_documents(data_dir: str) -> list:
                     if not body.strip():
                         body = f"[Slide {slide_num} of {fname} contains only images]"
 
+                    company = classify_company(fpath)
+                    company_str = f" | Company: {company}" if company else ""
                     anchor = (
                         f"[Presentation: {fname} | "
-                        f"Slide {slide_num}: {slide_title or 'Untitled'}]\n\n"
+                        f"Slide {slide_num}: {slide_title or 'Untitled'}{company_str}]\n\n"
                     )
 
                     base_meta = {
@@ -162,6 +192,7 @@ def load_pptx_documents(data_dir: str) -> list:
                         "filename": fname,
                         "slide_title": slide_title or "",
                         "client": classify_client(fpath),
+                        "company": company,
                     }
 
                     if len(body) > DENSE_SLIDE_THRESHOLD:
@@ -193,7 +224,7 @@ def _data_fingerprint(data_dir: str) -> str:
     Build a hash of every file's (path, size, mtime) tuple.
     SCHEMA_VERSION bump forces a one-time rebuild when the indexing pipeline changes.
     """
-    SCHEMA_VERSION = "v2-client-meta"
+    SCHEMA_VERSION = "v3-company-meta"
     entries = [f"__schema__:{SCHEMA_VERSION}"]
     for root, _, files in os.walk(data_dir):
         for f in sorted(files):
@@ -202,12 +233,16 @@ def _data_fingerprint(data_dir: str) -> str:
             entries.append(f"{fp}:{stat.st_size}:{stat.st_mtime}")
     return hashlib.md5("\n".join(entries).encode()).hexdigest()
 
+def get_current_fingerprint(data_dir: str) -> str:
+    """Public wrapper to get the directory fingerprint."""
+    return _data_fingerprint(data_dir)
 
 # ── RAG initialisation (cached across all sessions & reruns) ──────────────────
 
 @st.cache_resource(show_spinner=False)
-def initialize_rag(data_dir: str):
-    current_fp = _data_fingerprint(data_dir)
+def initialize_rag(data_dir: str, current_fp: str = None):
+    if current_fp is None:
+        current_fp = _data_fingerprint(data_dir)
 
     stored_fp = None
     if os.path.exists(FINGERPRINT_F):
@@ -226,8 +261,8 @@ def initialize_rag(data_dir: str):
                 total = len(vs.get(include=[]).get("ids", []))
             except Exception:
                 total = 0
-            llm = ChatGoogleGenerativeAI(
-                model="gemini-2.5-flash", temperature=0.2, streaming=True
+            llm = ChatGroq(
+                model_name="openai/gpt-oss-120b", temperature=0.2, streaming=True
             )
             return vs, llm, total, total, 0
         except Exception as e:
@@ -252,7 +287,10 @@ def initialize_rag(data_dir: str):
     all_docs  = non_pptx + pptx_docs
 
     for d in all_docs:
-        d.metadata["client"] = classify_client(d.metadata.get("source", ""))
+        src = d.metadata.get("source", "")
+        d.metadata["client"] = classify_client(src)
+        if "company" not in d.metadata:
+            d.metadata["company"] = classify_company(src)
 
     embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
     vs = Chroma.from_documents(all_docs, embeddings, persist_directory=CHROMA_DIR)
@@ -263,7 +301,7 @@ def initialize_rag(data_dir: str):
     except Exception:
         pass
 
-    llm = ChatGoogleGenerativeAI(
-        model="gemini-2.5-flash", temperature=0.2, streaming=True
+    llm = ChatGroq(
+        model_name="openai/gpt-oss-120b", temperature=0.2, streaming=True
     )
     return vs, llm, len(all_docs), len(pptx_docs), len(non_pptx)

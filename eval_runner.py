@@ -5,7 +5,7 @@ Offline evaluation harness for the RAG chatbot. Loads the existing ChromaDB
 index (built by the Streamlit app) and runs each test case from test.jsonl.
 
 Metrics computed per query
-  • LLM-as-judge score  (1–5 integer, via Gemini)
+  • LLM-as-judge score  (1–5 integer, via Groq)
   • Keyword recall      (fraction of expected keywords present in the answer)
   • Chunk relevance     (LLM binary 0/1 or fast keyword-match, for MRR/NDCG)
 
@@ -18,23 +18,33 @@ Per-query detail written to eval_results.jsonl.
 
 Usage
 -----
-  python eval_runner.py                      # default k=5, LLM relevance
-  python eval_runner.py --k 8                # retrieve 8 chunks
-  python eval_runner.py --fast-relevance     # keyword-match instead of LLM for chunk relevance
-  python eval_runner.py --quiet              # suppress per-query output
+  python eval_runner.py --fast-relevance          # recommended for free-tier Groq
+  python eval_runner.py --fast-relevance --delay 20  # extra caution on 8K TPM limit
+  python eval_runner.py --k 8                    # retrieve 8 chunks
+  python eval_runner.py --quiet                  # suppress per-query output
+
+Free-tier Groq limits (openai/gpt-oss-120b)
+  30 RPM  |  1 000 RPD  |  8 000 TPM  |  200 000 TPD
+
+  With --fast-relevance: 2 LLM calls/question (~1 950 tokens).
+  Default --delay 20 keeps token rate ≈ 1 950 tokens/20 s = 5 850 TPM  ✓
+
+  Without --fast-relevance: 7 LLM calls/question (~5 000 tokens).
+  Use --delay 40 to stay safely under 8 000 TPM.
 """
 
 import os
 import sys
 import json
 import math
+import time
 import argparse
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from dotenv import load_dotenv
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_community.vectorstores import Chroma
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_groq import ChatGroq
 
 # Import pure-Python helpers from the project modules
 # (no Streamlit calls happen at import time)
@@ -48,6 +58,11 @@ TEST_FILE    = "test.jsonl"
 RESULTS_FILE = "eval_results.jsonl"
 SUMMARY_FILE = "eval_summary.json"
 DEFAULT_K    = 5
+
+# ── Free-tier Groq rate-limit defaults ───────────────────────────────────────
+# default ≈ 1 950 tokens/question → safe at 20 s/question = 5 850 TPM (well under 8K).
+DEFAULT_DELAY_FAST = 20   # seconds between questions in fast-relevance mode
+DEFAULT_DELAY_LLM  = 40   # seconds between questions in full LLM mode
 
 
 # ── RAG loader (no Streamlit dependency) ──────────────────────────────────────
@@ -65,22 +80,51 @@ def _load_vs_and_llm() -> tuple:
 
     embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
     vs = Chroma(persist_directory=CHROMA_DIR, embedding_function=embeddings)
-    llm = ChatGoogleGenerativeAI(
-        model="gemini-2.5-flash", temperature=0.0, streaming=False
+    llm = ChatGroq(
+        model_name="openai/gpt-oss-120b", temperature=0.0, streaming=False
     )
     return vs, llm
+
+
+# ── Rate-limit-aware LLM invoke ──────────────────────────────────────────────
+
+def _llm_invoke(llm, prompt: str, max_retries: int = 4) -> str:
+    """
+    Call llm.invoke(prompt) with automatic retry on 429 rate-limit errors.
+    Sleeps 65 s on the first 429 (resets the 1-minute TPM window), then backs off.
+    Returns the response text, or raises on non-rate-limit errors.
+    """
+    import re as _re
+    wait = 65  # seconds – enough to let the TPM window fully reset
+    for attempt in range(1, max_retries + 1):
+        try:
+            result = llm.invoke(prompt)
+            if isinstance(result.content, str):
+                return result.content
+            return "".join(
+                i.get("text", "") for i in result.content if isinstance(i, dict)
+            )
+        except Exception as exc:
+            msg = str(exc)
+            is_rate_limit = "429" in msg or "rate_limit" in msg.lower() or "RateLimitError" in type(exc).__name__
+            if is_rate_limit and attempt < max_retries:
+                # Try to extract the suggested wait time from the error message
+                m = _re.search(r"try again in ([\d.]+)s", msg)
+                suggested = int(float(m.group(1))) + 2 if m else wait
+                actual_wait = max(suggested, wait)
+                print(f"         [429] Rate limit hit – waiting {actual_wait}s then retrying "
+                      f"(attempt {attempt}/{max_retries})…")
+                time.sleep(actual_wait)
+            else:
+                raise
+    raise RuntimeError("_llm_invoke: exceeded max retries")  # unreachable
 
 
 # ── Answer generation (non-streaming for batch eval) ─────────────────────────
 
 def _generate_answer(llm, prompt: str) -> str:
     try:
-        result = llm.invoke(prompt)
-        if isinstance(result.content, str):
-            return result.content
-        return "".join(
-            i.get("text", "") for i in result.content if isinstance(i, dict)
-        )
+        return _llm_invoke(llm, prompt)
     except Exception as e:
         return f"[Generation error: {e}]"
 
@@ -112,11 +156,9 @@ Score the RAG answer strictly on a 1-to-5 scale:
 Respond with ONLY valid JSON — no markdown fences, no extra text:
 {{"score": <integer 1-5>, "reasoning": "<one concise sentence>"}}"""
 
+    raw = ""   # initialised here so the except block can always reference it
     try:
-        result = llm.invoke(prompt)
-        raw = result.content if isinstance(result.content, str) else "".join(
-            i.get("text", "") for i in result.content if isinstance(i, dict)
-        )
+        raw = _llm_invoke(llm, prompt)
         # Strip markdown code fences if the model adds them
         text = raw.strip().lstrip("```json").lstrip("```").rstrip("```").strip()
         parsed = json.loads(text)
@@ -139,10 +181,7 @@ def _llm_chunk_relevance(llm, question: str, chunk_text: str) -> int:
         "Reply with ONLY the digit 1 (relevant) or 0 (not relevant). No other text."
     )
     try:
-        result = llm.invoke(prompt)
-        text = result.content if isinstance(result.content, str) else "".join(
-            i.get("text", "") for i in result.content if isinstance(i, dict)
-        )
+        text = _llm_invoke(llm, prompt)
         return 1 if text.strip()[:1] == "1" else 0
     except Exception:
         return 0
@@ -208,12 +247,19 @@ def run_eval(
     k: int = DEFAULT_K,
     verbose: bool = True,
     fast_relevance: bool = False,
+    delay: int | None = None,
     test_file: str = TEST_FILE,
 ) -> tuple:
     """
     Run the full evaluation. Returns (summary_dict, results_list).
     Results are also written to RESULTS_FILE and SUMMARY_FILE.
+
+    delay: seconds to sleep between questions (rate-limit guard for free-tier Groq).
+           Defaults to DEFAULT_DELAY_FAST (15 s) or DEFAULT_DELAY_LLM (40 s).
     """
+    if delay is None:
+        delay = DEFAULT_DELAY_FAST if fast_relevance else DEFAULT_DELAY_LLM
+
     if verbose:
         mode = "keyword-match" if fast_relevance else "LLM"
         print(f"[eval] Loading RAG pipeline (chunk relevance: {mode})…")
@@ -229,7 +275,15 @@ def run_eval(
                 test_cases.append(json.loads(line))
 
     if verbose:
-        print(f"[eval] {len(test_cases)} test cases  |  k={k}\n")
+        est_secs = len(test_cases) * delay
+        est_str  = str(timedelta(seconds=est_secs))
+        calls_q  = (k + 2) if not fast_relevance else 2
+        print(
+            f"[eval] {len(test_cases)} test cases  |  k={k}  |  "
+            f"delay={delay}s/question  |  ~{calls_q} LLM calls/question\n"
+            f"[eval] Estimated run time: {est_str}  "
+            f"(Groq free tier: 8K TPM / 30 RPM)\n"
+        )
 
     results = []
     relevance_lists = []
@@ -313,6 +367,12 @@ def run_eval(
                 f"kw_recall={kw_recall:.0%}  "
                 f"rel_chunks={rel_str}"
             )
+
+        # ── Rate-limit guard ──────────────────────────────────────────────────
+        if i < len(test_cases):   # no sleep after the last question
+            if verbose:
+                print(f"         ⏳ waiting {delay}s (rate-limit guard)…")
+            time.sleep(delay)
 
     # ── Aggregate metrics ─────────────────────────────────────────────────────
     valid_scores = [r["judge_score"] for r in results if r["judge_score"] > 0]
@@ -404,7 +464,14 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--fast-relevance", action="store_true",
-        help="Use keyword matching instead of LLM for chunk relevance scoring (faster, cheaper).",
+        help="Use keyword matching instead of LLM calls for chunk relevance (recommended "
+             "for free-tier Groq: saves 5 LLM calls and ~3 000 tokens per question).",
+    )
+    parser.add_argument(
+        "--delay", type=int, default=None,
+        help=f"Seconds to sleep between questions (default: {DEFAULT_DELAY_FAST}s in "
+             f"fast-relevance mode, {DEFAULT_DELAY_LLM}s in LLM mode). "
+             "Set 0 to disable (only if you have a paid Groq plan).",
     )
     parser.add_argument(
         "--quiet", action="store_true",
@@ -416,9 +483,17 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
+    if not args.fast_relevance:
+        print(
+            "[WARN] Running in full LLM relevance mode.\n"
+            "       This uses ~5 000 tokens/question on the free Groq tier (8K TPM limit).\n"
+            "       Consider --fast-relevance for a faster, token-efficient run.\n"
+        )
+
     run_eval(
         k=args.k,
         verbose=not args.quiet,
         fast_relevance=args.fast_relevance,
+        delay=args.delay,
         test_file=args.test_file,
     )

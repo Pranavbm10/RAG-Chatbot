@@ -9,7 +9,7 @@ import os
 from datetime import datetime
 import streamlit as st
 
-from ingestion import initialize_rag, DATA_DIR, CLIENT_LABELS, classify_client
+from ingestion import initialize_rag, DATA_DIR, CLIENT_LABELS, classify_client, get_current_fingerprint
 from rag import (
     detect_clients_in_query,
     retrieve_chunks,
@@ -462,6 +462,9 @@ if "messages" not in st.session_state:
 
 # ── RAG load (show loading screen only on first session init) ─────────────────
 
+# Calculate the fingerprint instantly to ensure we hit the right cache
+current_fp = get_current_fingerprint(DATA_DIR)
+
 if "rag_ready" not in st.session_state:
     placeholder = st.empty()
     placeholder.markdown("""
@@ -472,12 +475,12 @@ if "rag_ready" not in st.session_state:
     </div>
     """, unsafe_allow_html=True)
 
-    vs, llm, *_ = initialize_rag(DATA_DIR)
+    vs, llm, *_ = initialize_rag(DATA_DIR, current_fp)
 
     st.session_state.rag_ready = True
     placeholder.empty()
 else:
-    vs, llm, *_ = initialize_rag(DATA_DIR)
+    vs, llm, *_ = initialize_rag(DATA_DIR, current_fp)
 
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
@@ -510,7 +513,7 @@ with st.sidebar:
     st.markdown('<div class="sb-section">Active Model</div>', unsafe_allow_html=True)
     st.markdown("""
     <div class="model-badge">
-        ✦&nbsp; Gemini 2.5 Flash
+        ✦&nbsp; GPT-OSS 120B (Groq)
     </div>
     """, unsafe_allow_html=True)
 
@@ -599,7 +602,7 @@ with st.sidebar:
         Brillio is an enterprise RAG assistant that retrieves answers directly from your
         internal knowledge base — presentations, reports, and proposals.<br><br>
         Documents are indexed once and cached for instant subsequent retrieval.
-        Powered by <strong style="color:#5BAADC;">Gemini</strong>,
+        Powered by <strong style="color:#5BAADC;">Groq</strong>,
         <strong style="color:#5BAADC;">ChromaDB</strong>, and
         <strong style="color:#5BAADC;">LangChain</strong>.
         </div>

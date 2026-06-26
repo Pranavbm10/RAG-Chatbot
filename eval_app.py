@@ -50,6 +50,11 @@ html, body, [class*="css"] { font-family: 'Inter', sans-serif !important; }
     padding: 18px 22px;
     text-align: center;
     box-shadow: 0 2px 10px rgba(0,0,0,0.05);
+    height: 140px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
 }
 .metric-label {
     font-size: 0.72rem;
@@ -241,10 +246,26 @@ with st.sidebar:
     k_val = st.slider("Chunks to retrieve (k)", 1, 10, 5, key="eval_k")
     fast_rel = st.toggle(
         "Fast relevance (keyword-match)",
-        value=False,
+        value=True,
         help="Use keyword matching instead of LLM calls for chunk relevance scoring. "
-             "Much faster but less accurate for MRR/NDCG.",
+             "Recommended for free-tier Groq (saves ~3 000 tokens per question).",
     )
+
+    delay_default = 15 if fast_rel else 40
+    delay_val = st.number_input(
+        "Delay between questions (s)",
+        min_value=0, max_value=120,
+        value=delay_default,
+        step=5,
+        key="eval_delay",
+        help="Seconds to wait between questions. Protects the 8K tokens/min free-tier "
+             "limit. Recommended: 15 s (fast) or 40 s (LLM relevance).",
+    )
+
+    est_secs = len(load_test_cases()) * int(delay_val)
+    if est_secs > 0:
+        m, s = divmod(est_secs, 60)
+        st.caption(f"Estimated run time: {m}m {s}s")
 
     st.markdown("<br>", unsafe_allow_html=True)
     run_eval_btn = st.button("▶  Run Evaluation", use_container_width=True)
@@ -256,7 +277,10 @@ with st.sidebar:
         Each test question is answered by the RAG pipeline. An LLM judge
         compares the answer to the reference on a 1–5 scale.<br><br>
         <strong style="color:#5BAADC;">MRR</strong> — Mean Reciprocal Rank<br>
-        <strong style="color:#5BAADC;">NDCG</strong> — Normalised Discounted Cumulative Gain
+        <strong style="color:#5BAADC;">NDCG</strong> — Normalised Discounted Cumulative Gain<br><br>
+        <strong style="color:#E67E22;">Free-tier Groq limits</strong><br>
+        30 RPM &nbsp;•&nbsp; 8K TPM &nbsp;•&nbsp; 1K RPD<br>
+        Use fast relevance + 15 s delay to stay safely under limits.
     </div>
     """, unsafe_allow_html=True)
 
@@ -272,15 +296,17 @@ with st.sidebar:
 # ── Run evaluation ────────────────────────────────────────────────────────────
 
 if run_eval_btn:
-    cmd = [sys.executable, "eval_runner.py", "--k", str(k_val)]
+    cmd = [sys.executable, "eval_runner.py", "--k", str(k_val), "--delay", str(int(delay_val))]
     if fast_rel:
         cmd.append("--fast-relevance")
 
+    mode_str  = "keyword" if fast_rel else "LLM"
+    m, s = divmod(len(load_test_cases()) * int(delay_val), 60)
     prog_placeholder = st.empty()
     prog_placeholder.info(
-        f"⏳ Running evaluation with k={k_val}, "
-        f"relevance={'keyword' if fast_rel else 'LLM'}…  "
-        f"This may take several minutes."
+        f"⏳ Running evaluation — k={k_val}, relevance={mode_str}, "
+        f"delay={int(delay_val)}s/question.  "
+        f"Estimated time: {m}m {s}s (Groq free-tier rate limiting active)."
     )
 
     result = subprocess.run(cmd, capture_output=True, text=True, cwd=".")

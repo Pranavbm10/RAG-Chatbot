@@ -9,13 +9,14 @@ No Streamlit UI code lives here.
 import os
 from datetime import datetime
 
-from ingestion import CLIENT_LABELS, classify_client
+from ingestion import CLIENT_LABELS, classify_client, COMPANY_TO_CLIENT
 
 
 # ── Auto client detection from query ─────────────────────────────────────────
 
-def _build_client_aliases(client_labels: dict[str, str]) -> dict[str, str]:
-    """Auto-generate query-detection aliases from the discovered client labels."""
+def _build_client_aliases(client_labels: dict[str, str],
+                          company_to_client: dict[str, str]) -> dict[str, str]:
+    """Auto-generate query-detection aliases from the discovered client labels and company names."""
     aliases: dict[str, str] = {}
     for folder_key, label in client_labels.items():
         label_lower = label.lower()
@@ -25,10 +26,18 @@ def _build_client_aliases(client_labels: dict[str, str]) -> dict[str, str]:
         words = [w for w in label_lower.split() if w not in ("r&d",)]
         if words:
             aliases[f" {words[-1]}"] = label              # e.g. " alpha"
+    # Add company-level aliases so "apple" → "Strategic Accounts", etc.
+    for company_name, client_label in company_to_client.items():
+        aliases[f" {company_name}"] = client_label        # e.g. " apple"
+        # Also add without trailing short tokens like "ge", "aws", "gcp"
+        words = company_name.split()
+        if len(words) > 1 and len(words[-1]) <= 3:
+            short = " ".join(words[:-1])
+            aliases[f" {short}"] = client_label           # e.g. " general electric"
     return aliases
 
 
-_CLIENT_ALIASES: dict[str, str] = _build_client_aliases(CLIENT_LABELS)
+_CLIENT_ALIASES: dict[str, str] = _build_client_aliases(CLIENT_LABELS, COMPANY_TO_CLIENT)
 
 
 def detect_clients_in_query(query: str) -> list[str]:
