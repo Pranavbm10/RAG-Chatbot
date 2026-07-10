@@ -1,23 +1,23 @@
 {
-  "run_at": "2026-07-11T00:59:54",
+  "run_at": "2026-07-11T01:08:04",
   "pdf_dir": "C:\\Users\\Aniruddha.Mishra\\Downloads\\RAG-Chatbot\\dummy_data\\PDFs",
   "docx_dir": "C:\\Users\\Aniruddha.Mishra\\Downloads\\RAG-Chatbot\\dummy_data\\DOCX",
   "categories_run": [
     15
   ],
   "total_tests": 10,
-  "pass": 9,
-  "fail": 1,
+  "pass": 8,
+  "fail": 2,
   "skip": 0,
   "error": 0,
-  "pass_rate": 0.9,
-  "critical_failures": 1,
+  "pass_rate": 0.8,
+  "critical_failures": 2,
   "high_failures": 0,
   "by_category": {
     "DOCX Extraction": {
       "total": 10,
-      "pass": 9,
-      "fail": 1,
+      "pass": 8,
+      "fail": 2,
       "skip": 0,
       "error": 0
     }
@@ -33,7 +33,7 @@
     "embedding_latency_p95_ms": 200.0,
     "retrieval_hit_rate": 0.9
   },
-  "avg_duration_s": 4.565,
-  "total_duration_s": 45.65,
+  "avg_duration_s": 5.309,
+  "total_duration_s": 53.09,
   "release_gate": "BLOCK"
 }
