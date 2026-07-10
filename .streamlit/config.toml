@@ -7,6 +7,12 @@ font                = "sans serif"
 
 [server]
 headless            = true
+# Disable deep module watcher to silence harmless ModuleNotFoundError
+# warnings from transformers' unused vision models (torchvision not installed).
+fileWatcherType     = "none"
+
+[logger]
+level               = "error"
 
 [browser]
 gatherUsageStats    = false
