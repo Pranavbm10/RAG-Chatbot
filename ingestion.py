@@ -219,6 +219,71 @@ def load_pptx_documents(data_dir: str) -> list:
     return pptx_docs
 
 
+# ── DOCX loader (dedicated, mirrors the PPTX pattern) ───────────────────────
+
+def load_docx_documents(data_dir: str) -> list:
+    """
+    Dedicated Word (.docx) loader mirroring `load_pptx_documents()`:
+
+    - Uses `UnstructuredWordDocumentLoader` (same `unstructured` backend the
+      PDF path already uses — zero new runtime deps).
+    - `chunking_strategy="by_title"` groups small elements under the nearest
+      heading so single-line titles/paragraphs don't become their own chunk.
+    - Every chunk is prefixed with a context anchor:
+        [Document: <filename> | Section: <heading/category>{ | Company: <X>}]
+      so a retrieved fragment always carries its origin.
+    - Structural furniture (Header/Footer/PageNumber) is filtered downstream
+      by the existing `_dedupe_and_drop_furniture()` step.
+    """
+    from langchain_community.document_loaders import UnstructuredWordDocumentLoader
+
+    docx_docs: list = []
+    for root, _, files in os.walk(data_dir):
+        for fname in files:
+            if not fname.lower().endswith(".docx") or fname.startswith("~"):
+                continue
+            fpath = os.path.join(root, fname)
+            try:
+                elements = UnstructuredWordDocumentLoader(
+                    fpath,
+                    mode="elements",
+                    strategy="fast",
+                    chunking_strategy="by_title",
+                    max_characters=1200,
+                    combine_text_under_n_chars=300,
+                    languages=["eng"],
+                ).load()
+            except Exception as exc:
+                st.warning(f"Could not load {fname}: {exc}")
+                continue
+
+            company = classify_company(fpath)
+            company_str = f" | Company: {company}" if company else ""
+            client = classify_client(fpath)
+            total = len(elements)
+
+            for i, d in enumerate(elements):
+                section = (
+                    d.metadata.get("parent_id")
+                    or d.metadata.get("category")
+                    or "Body"
+                )
+                anchor = (
+                    f"[Document: {fname} | Section: {section}{company_str}]\n\n"
+                )
+                d.page_content = anchor + d.page_content
+                d.metadata.update({
+                    "source": fpath,
+                    "filename": fname,
+                    "client": client,
+                    "company": company,
+                    "chunk_index": i,
+                    "total_chunks": total,
+                })
+                docx_docs.append(d)
+    return docx_docs
+
+
 # ── Embedding model (shared, cached across reruns) ────────────────────────────
 
 # Categories that carry no retrieval signal on research/enterprise PDFs.
@@ -273,7 +338,7 @@ def _data_fingerprint(data_dir: str) -> str:
     Build a hash of every file's (path, size, mtime) tuple.
     SCHEMA_VERSION bump forces a one-time rebuild when the indexing pipeline changes.
     """
-    SCHEMA_VERSION = "v5.1-dedupe-furniture"
+    SCHEMA_VERSION = "v5.2-docx-loader"
     entries = [f"__schema__:{SCHEMA_VERSION}"]
     for root, _, files in os.walk(data_dir):
         for f in sorted(files):
@@ -313,7 +378,8 @@ def initialize_rag(data_dir: str, current_fp: str = None):
             llm = ChatGroq(
                 model_name="openai/gpt-oss-120b", temperature=0.2, streaming=True
             )
-            return vs, llm, total, total, 0
+            # Fast-path: on-disk index — per-format breakdown is unknown.
+            return vs, llm, total, total, 0, 0
         except Exception as e:
             st.warning(f"Fast-load failed ({e}). Rebuilding index…")
 
@@ -325,7 +391,8 @@ def initialize_rag(data_dir: str, current_fp: str = None):
     non_pptx = []
     try:
         loader = DirectoryLoader(
-            data_dir, glob="**/*.*", exclude=["**/*.pptx"],
+            # Exclude formats that have dedicated loaders below.
+            data_dir, glob="**/*.*", exclude=["**/*.pptx", "**/*.docx"],
             loader_cls=UnstructuredFileLoader,
             loader_kwargs={
                 # fast = text-layer only; no layout model, no OCR.
@@ -343,7 +410,8 @@ def initialize_rag(data_dir: str, current_fp: str = None):
         st.warning(f"Non-PPTX loader skipped: {e}")
 
     pptx_docs = load_pptx_documents(data_dir)
-    all_docs  = non_pptx + pptx_docs
+    docx_docs = load_docx_documents(data_dir)
+    all_docs  = non_pptx + pptx_docs + docx_docs
 
     for d in all_docs:
         src = d.metadata.get("source", "")
@@ -366,4 +434,4 @@ def initialize_rag(data_dir: str, current_fp: str = None):
     llm = ChatGroq(
         model_name="openai/gpt-oss-120b", temperature=0.2, streaming=True
     )
-    return vs, llm, len(all_docs), len(pptx_docs), len(non_pptx)
+    return vs, llm, len(all_docs), len(pptx_docs), len(non_pptx), len(docx_docs)

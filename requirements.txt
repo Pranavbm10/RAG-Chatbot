@@ -8,6 +8,7 @@ gradio
 streamlit
 pypdf
 docx2txt
+python-docx
 openpyxl
 unstructured
 python-pptx
