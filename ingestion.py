@@ -16,8 +16,10 @@ from dotenv import load_dotenv
 from langchain_community.document_loaders import DirectoryLoader, UnstructuredFileLoader
 from langchain_core.documents import Document
 from pptx import Presentation
-from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_huggingface import HuggingFaceEmbeddings  # kept for backward compatibility
+from langchain_community.embeddings import HuggingFaceBgeEmbeddings
 from langchain_community.vectorstores import Chroma
+from langchain_community.vectorstores.utils import filter_complex_metadata
 from langchain_groq import ChatGroq
 
 load_dotenv()
@@ -217,6 +219,53 @@ def load_pptx_documents(data_dir: str) -> list:
     return pptx_docs
 
 
+# ── Embedding model (shared, cached across reruns) ────────────────────────────
+
+# Categories that carry no retrieval signal on research/enterprise PDFs.
+_DROP_CATEGORIES = frozenset({"Header", "Footer", "PageNumber"})
+
+
+def _dedupe_and_drop_furniture(docs: list) -> list:
+    """Drop page furniture (Header/Footer/PageNumber) and exact-duplicate text
+    within each source file. Journal PDFs repeat running headers on every page,
+    which inflates the vector store and hurts MMR diversity.
+    """
+    seen_per_source: dict[str, set[str]] = {}
+    kept = []
+    for d in docs:
+        if d.metadata.get("category") in _DROP_CATEGORIES:
+            continue
+        text = d.page_content.strip()
+        if not text:
+            continue
+        src = d.metadata.get("source", "")
+        seen = seen_per_source.setdefault(src, set())
+        if text in seen:
+            continue
+        seen.add(text)
+        kept.append(d)
+    return kept
+
+
+@st.cache_resource(show_spinner=False)
+def _load_embedding_model():
+    """Load BGE-base once and reuse across fast-load and rebuild paths.
+
+    BGE uses ASYMMETRIC encoding: queries must be prefixed with a specific
+    instruction; passages are encoded as-is. `HuggingFaceBgeEmbeddings`
+    handles this automatically via `query_instruction`.
+    """
+    return HuggingFaceBgeEmbeddings(
+        model_name="BAAI/bge-base-en-v1.5",
+        model_kwargs={"device": "cpu"},
+        encode_kwargs={
+            "normalize_embeddings": True,
+            "batch_size": 64,
+        },
+        query_instruction="Represent this sentence for searching relevant passages: ",
+    )
+
+
 # ── Fingerprinting ────────────────────────────────────────────────────────────
 
 def _data_fingerprint(data_dir: str) -> str:
@@ -224,7 +273,7 @@ def _data_fingerprint(data_dir: str) -> str:
     Build a hash of every file's (path, size, mtime) tuple.
     SCHEMA_VERSION bump forces a one-time rebuild when the indexing pipeline changes.
     """
-    SCHEMA_VERSION = "v3-company-meta"
+    SCHEMA_VERSION = "v5.1-dedupe-furniture"
     entries = [f"__schema__:{SCHEMA_VERSION}"]
     for root, _, files in os.walk(data_dir):
         for f in sorted(files):
@@ -255,7 +304,7 @@ def initialize_rag(data_dir: str, current_fp: str = None):
     if stored_fp == current_fp and os.path.exists(CHROMA_DIR):
         # ── Fast path: documents unchanged → load from disk ──────────────────
         try:
-            embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+            embeddings = _load_embedding_model()
             vs = Chroma(persist_directory=CHROMA_DIR, embedding_function=embeddings)
             try:
                 total = len(vs.get(include=[]).get("ids", []))
@@ -278,8 +327,18 @@ def initialize_rag(data_dir: str, current_fp: str = None):
         loader = DirectoryLoader(
             data_dir, glob="**/*.*", exclude=["**/*.pptx"],
             loader_cls=UnstructuredFileLoader,
+            loader_kwargs={
+                # fast = text-layer only; no layout model, no OCR.
+                # ~20x faster than hi_res on CPU; sufficient for text-layer PDFs.
+                # Trade-off: no Table/Image/Formula elements are recognised.
+                "strategy": "fast",
+                "mode": "elements",       # one Document per structural element
+                                            # (Title, NarrativeText, ListItem, ...)
+                "languages": ["eng"],     # silences per-file default-language warning
+            },
         )
         non_pptx = loader.load()
+        non_pptx = _dedupe_and_drop_furniture(non_pptx)
     except Exception as e:
         st.warning(f"Non-PPTX loader skipped: {e}")
 
@@ -292,7 +351,10 @@ def initialize_rag(data_dir: str, current_fp: str = None):
         if "company" not in d.metadata:
             d.metadata["company"] = classify_company(src)
 
-    embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+    embeddings = _load_embedding_model()
+    # Chroma metadata values must be scalar. `unstructured` attaches dict-shaped
+    # fields (e.g. `coordinates`, `links`) to each element; strip those.
+    all_docs = filter_complex_metadata(all_docs)
     vs = Chroma.from_documents(all_docs, embeddings, persist_directory=CHROMA_DIR)
 
     try:

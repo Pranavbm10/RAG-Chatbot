@@ -1,0 +1,107 @@
+﻿.\.venv\Scripts\python.exe : 
+C:\Users\Aniruddha.Mishra\Downloads\RAG-Chatbot\analyze_unstructured.py:28: 
+DeprecationWarning: `langchain-community` is being sunset and is no longer 
+actively maintained. See 
+https://github.com/langchain-ai/langchain-community/issues/674 for details and 
+migration guidance toward standalone integration packages.
+At line:1 char:32
++ ... NG="utf-8"; .\.venv\Scripts\python.exe -u analyze_unstructured.py *>  ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (C:\Users\Anirud...ation packages. 
+   :String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  from langchain_community.document_loaders import UnstructuredFileLoader
+
+=== UnstructuredFileLoader pipeline analysis ===
+  dir       : C:\Users\Aniruddha.Mishra\Downloads\RAG-Chatbot\dummy_data\PDFs
+  strategy  : fast
+  mode      : elements
+  files     : 6
+------------------------------------------------------------------------------
+file                                                     elems    chars     sec
+------------------------------------------------------------------------------
+C:\Users\Aniruddha.Mishra\Downloads\RAG-Chatbot\analyze_unstructured.py:60: 
+LangChainDeprecationWarning: The class `UnstructuredFileLoader` was deprecated 
+in LangChain 0.2.8 and will be removed in 1.0. An updated version of the class 
+exists in the `langchain-unstructured package and should be used instead. To 
+use it run `pip install -U `langchain-unstructured` and import as `from 
+`langchain_unstructured import UnstructuredLoader``.
+  loader = UnstructuredFileLoader(
+Warning: No languages specified, defaulting to English.
+Agentic RAG.pdf                                            230    30318    8.51
+Warning: No languages specified, defaulting to English.
+Graph RAG.pdf                                             2032   362128    9.08
+Warning: No languages specified, defaulting to English.
+RAG (trends, archtecture and use cases).pdf                243    39993    1.46
+Warning: No languages specified, defaulting to English.
+RAG( Patterns Balancing Retrieval ).pdf                    118    28781    0.90
+Cannot set non-stroke color: /'R23' is an invalid float value
+Cannot set non-stroke color: /'R32' is an invalid float value
+Cannot set non-stroke color: /'R23' is an invalid float value
+Cannot set non-stroke color: /'R32' is an invalid float value
+Cannot set non-stroke color: /'R37' is an invalid float value
+Cannot set non-stroke color: /'R40' is an invalid float value
+Cannot set non-stroke color: /'R40' is an invalid float value
+Cannot set non-stroke color: /'R43' is an invalid float value
+Cannot set non-stroke color: /'R48' is an invalid float value
+Cannot set non-stroke color: /'R50' is an invalid float value
+Cannot set non-stroke color: /'R48' is an invalid float value
+Cannot set non-stroke color: /'R50' is an invalid float value
+Cannot set non-stroke color: /'R51' is an invalid float value
+Cannot set non-stroke color: /'R53' is an invalid float value
+Cannot set non-stroke color: /'R53' is an invalid float value
+Cannot set non-stroke color: /'R55' is an invalid float value
+Cannot set non-stroke color: /'R65' is an invalid float value
+Cannot set non-stroke color: /'R68' is an invalid float value
+Cannot set non-stroke color: /'R65' is an invalid float value
+Cannot set non-stroke color: /'R68' is an invalid float value
+Cannot set non-stroke color: /'R69' is an invalid float value
+Cannot set non-stroke color: /'R71' is an invalid float value
+Cannot set non-stroke color: /'R71' is an invalid float value
+Cannot set non-stroke color: /'R73' is an invalid float value
+Cannot set non-stroke color: /'R75' is an invalid float value
+Cannot set non-stroke color: /'R77' is an invalid float value
+Cannot set non-stroke color: /'R75' is an invalid float value
+Cannot set non-stroke color: /'R77' is an invalid float value
+Cannot set non-stroke color: /'R78' is an invalid float value
+Cannot set non-stroke color: /'R80' is an invalid float value
+Cannot set non-stroke color: /'R80' is an invalid float value
+Cannot set non-stroke color: /'R82' is an invalid float value
+Warning: No languages specified, defaulting to English.
+Retrieval-Augmented Generation(enhanced PDF structure r    299    48272    1.11
+Warning: No languages specified, defaulting to English.
+Retrival-Augmented generation.pdf                          176    53796   10.10
+------------------------------------------------------------------------------
+TOTAL                                                     3098   563288   31.17
+
+=== Element-type histogram (across all files) ===
+  NarrativeText          1469 ( 47.4%)  ###################
+  Title                   728 ( 23.5%)  #########
+  UncategorizedText       448 ( 14.5%)  #####
+  ListItem                272 (  8.8%)  ###
+  Footer                  151 (  4.9%)  #
+  Header                   30 (  1.0%)  
+
+=== Per-file element categories ===
+  Agentic RAG.pdf
+      Title=88, NarrativeText=82, UncategorizedText=36, ListItem=10, Header=7, Footer=7
+  Graph RAG.pdf
+      NarrativeText=1032, Title=387, UncategorizedText=320, ListItem=212, Footer=81
+  RAG (trends, archtecture and use cases).pdf
+      NarrativeText=85, Title=62, Footer=41, UncategorizedText=27, Header=18, ListItem=10
+  RAG( Patterns Balancing Retrieval ).pdf
+      NarrativeText=44, Title=40, UncategorizedText=17, ListItem=6, Footer=6, Header=5
+  Retrieval-Augmented Generation(enhanced PDF structure recognition).pdf
+      Title=118, NarrativeText=102, UncategorizedText=36, ListItem=27, Footer=16
+  Retrival-Augmented generation.pdf
+      NarrativeText=124, Title=33, UncategorizedText=12, ListItem=7
+
+=== Sample: first element of first file ===
+Warning: No languages specified, defaulting to English.
+  source   : C:\Users\Aniruddha.Mishra\Downloads\RAG-Chatbot\dummy_data\PDFs\Agentic RAG.pdf
+  category : Header
+  page#    : 1
+  metadata : ['source', 'coordinates', 'file_directory', 'filename', 'last_modified', 'links', 'page_number', 'languages', 'filetype', 'category', 'element_id']
+  content  : 'International Journal of Computer Trends and Technology Volume 73 Issue 1, 91-97, January 2025 ISSN: 2231ΓÇô2803 / https://doi.org/10.14445/22312803/IJCTT-V73I1P111 ┬⌐ 2025 Seventh Sense Research Group┬«'
+

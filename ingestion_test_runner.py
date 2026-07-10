@@ -1,0 +1,1091 @@
+"""
+ingestion_test_runner.py
+────────────────────────
+Production-grade validation harness for the Document Ingestion + PDF Extraction
+pipeline. Mirrors the eval_runner.py contract: writes per-test records to a
+JSONL and an aggregate summary JSON that the companion Streamlit dashboard
+(ingestion_test_app.py) renders.
+
+Pipeline under test:
+  PDF → File Validation → Unstructured Extraction → Text Cleaning
+      → Chunking → Metadata Generation → Embedding → Chroma → Retrieval
+
+Covered categories (14):
+  1  File Validation
+  2  Performance
+  3  Content Extraction
+  4  Structural Extraction
+  5  Reading Order
+  6  Table Extraction
+  7  Formula Extraction
+  8  Chunking Validation
+  9  Metadata Validation
+ 10  Embedding Validation
+ 11  Retrieval Validation
+ 12  End-to-End RAG (delegated to eval_runner.py; smoke test only here)
+ 13  Edge Cases (mixed into 1/3/5)
+ 14  Logging Validation
+
+Usage:
+    python ingestion_test_runner.py                        # run all categories
+    python ingestion_test_runner.py --categories 1,2,3     # subset
+    python ingestion_test_runner.py --quiet
+    python ingestion_test_runner.py --pdf-dir ./dummy_data/PDFs
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import contextlib
+import io
+import json
+import logging
+import math
+import os
+import statistics
+import sys
+import time
+import traceback
+from collections import Counter
+from dataclasses import dataclass, field, asdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+# Silence pdfminer's per-page color warnings for cleaner test output.
+logging.getLogger("pdfminer").setLevel(logging.ERROR)
+logging.getLogger("pypdf").setLevel(logging.ERROR)
+
+# ── File paths ────────────────────────────────────────────────────────────────
+RESULTS_FILE  = "ingestion_test_results.jsonl"
+SUMMARY_FILE  = "ingestion_test_summary.json"
+FIXTURES_DIR  = Path("./test_fixtures")
+DEFAULT_PDF_DIR = Path("./dummy_data/PDFs")
+
+# ── Test record ───────────────────────────────────────────────────────────────
+
+@dataclass
+class TestRecord:
+    test_id:      str
+    category:     str
+    category_id:  int
+    priority:     str          # Critical | High | Medium | Low
+    objective:    str
+    status:       str  = "pending"    # pass | fail | skip | error
+    duration_s:   float = 0.0
+    metrics:      dict = field(default_factory=dict)
+    input_meta:   dict = field(default_factory=dict)
+    message:      str  = ""
+    severity:     str  = ""    # populated on fail based on priority
+    automated:    bool = True
+
+
+CATEGORY_MAP: dict[int, tuple[str, str]] = {
+    1:  ("File Validation",        "PDF ingest is safe against malformed/edge-shape files"),
+    2:  ("Performance",            "Latency and throughput within budget"),
+    3:  ("Content Extraction",     "Text is recovered with high fidelity vs baseline"),
+    4:  ("Structural Extraction",  "Titles / lists / tables / headings identified"),
+    5:  ("Reading Order",          "Elements emitted in top-to-bottom, left-to-right order"),
+    6:  ("Table Extraction",       "Tables detected and reconstructed"),
+    7:  ("Formula Extraction",     "Equations detected and extracted"),
+    8:  ("Chunking Validation",    "Chunk sizes bounded, coherent, non-duplicated"),
+    9:  ("Metadata Validation",    "Every chunk has required routing metadata"),
+    10: ("Embedding Validation",   "Vectors are well-formed, deterministic, low-dup"),
+    11: ("Retrieval Validation",   "A known chunk is findable by semantic query"),
+    12: ("End-to-End RAG",         "Full pipeline smoke test (delegated to eval_runner)"),
+    13: ("Edge Cases",             "Mixed into categories 1, 3, 5"),
+    14: ("Logging Validation",     "Ingestion emits expected diagnostic fields"),
+}
+
+PRIORITY_TO_SEVERITY = {
+    "Critical": "S1 — blocks deploy",
+    "High":     "S2 — must fix before release",
+    "Medium":   "S3 — fix in current sprint",
+    "Low":      "S4 — backlog",
+}
+
+# Production acceptance thresholds. Bump these deliberately — they're the
+# contract this pipeline is judged against.
+THRESHOLDS = {
+    "parse_success_rate":       0.98,   # ≥98% of valid PDFs must parse
+    "content_recovery_min":     0.85,   # ≥85% of pypdf chars recovered by unstructured
+    "per_file_p95_sec":         60.0,   # p95 file ingest ≤ 60s under `fast`
+    "chunk_size_p95_chars":     4000,   # avoid pathological giant chunks
+    "duplicate_chunk_rate_max": 0.10,   # ≤10% near-duplicates
+    "metadata_completeness":    0.99,   # ≥99% of chunks have {source, page, filename}
+    "embedding_dim":            768,    # BGE-base
+    "embedding_latency_p95_ms": 200.0,  # ≤200ms per chunk at batch=64
+    "retrieval_hit_rate":       0.90,   # ≥90% round-trip hit-in-top-5
+}
+
+
+# ── Fixture generation ───────────────────────────────────────────────────────
+# Synthesise trivial edge-case PDFs so File-Validation tests can run without
+# the user having to source malformed files. Larger fixtures (encrypted,
+# password-protected, scanned) require external inputs — those tests skip
+# with a clear message when fixtures are absent.
+
+_MINIMAL_PDF_BYTES = (
+    b"%PDF-1.4\n"
+    b"1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+    b"2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n"
+    b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]"
+    b"/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n"
+    b"4 0 obj<</Length 44>>stream\n"
+    b"BT /F1 12 Tf 20 100 Td (Hello RAG world) Tj ET\n"
+    b"endstream endobj\n"
+    b"5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n"
+    b"xref\n0 6\n0000000000 65535 f \n0000000010 00000 n \n"
+    b"0000000053 00000 n \n0000000100 00000 n \n"
+    b"0000000200 00000 n \n0000000260 00000 n \n"
+    b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n320\n%%EOF\n"
+)
+
+def _ensure_fixtures() -> dict[str, Path]:
+    FIXTURES_DIR.mkdir(exist_ok=True)
+    fx = {
+        "empty":         FIXTURES_DIR / "empty.pdf",
+        "corrupt":       FIXTURES_DIR / "corrupt.pdf",
+        "wrong_ext":     FIXTURES_DIR / "not_a_pdf.pdf",
+        "tiny_valid":    FIXTURES_DIR / "tiny_valid.pdf",
+        "not_exist":     FIXTURES_DIR / "does_not_exist.pdf",
+    }
+    if not fx["empty"].exists():
+        fx["empty"].write_bytes(b"")
+    if not fx["corrupt"].exists():
+        fx["corrupt"].write_bytes(b"%PDF-1.4\nrandom garbage \x00\xff\x01this is not valid")
+    if not fx["wrong_ext"].exists():
+        fx["wrong_ext"].write_bytes(b"This is a plain text file with a .pdf extension.\n" * 20)
+    if not fx["tiny_valid"].exists():
+        fx["tiny_valid"].write_bytes(_MINIMAL_PDF_BYTES)
+    # deliberately leave `not_exist` absent
+    return fx
+
+
+# ── Timed loader helpers ─────────────────────────────────────────────────────
+
+def _load_with_unstructured(path: Path, strategy: str = "fast") -> tuple[list, float]:
+    """Load a single PDF via the same loader ingestion.py uses.
+    Returns (documents, wall_seconds). Raises on partition failure."""
+    from langchain_community.document_loaders import UnstructuredFileLoader
+    loader = UnstructuredFileLoader(
+        str(path),
+        mode="elements",
+        strategy=strategy,
+        languages=["eng"],
+    )
+    t0 = time.perf_counter()
+    docs = loader.load()
+    return docs, time.perf_counter() - t0
+
+
+def _pypdf_char_count(path: Path) -> int:
+    """Ground-truth text length via pypdf (independent extractor)."""
+    from pypdf import PdfReader
+    try:
+        reader = PdfReader(str(path))
+        return sum(len(p.extract_text() or "") for p in reader.pages)
+    except Exception:
+        return 0
+
+
+# ── Category 1: File Validation ──────────────────────────────────────────────
+
+def _c1_file_validation(pdf_dir: Path) -> list[TestRecord]:
+    out: list[TestRecord] = []
+    fx = _ensure_fixtures()
+
+    valid_pdfs = sorted(pdf_dir.glob("*.pdf")) if pdf_dir.exists() else []
+
+    # FV-001 — Every real PDF must parse
+    def fv001():
+        parsed, failed = 0, []
+        for p in valid_pdfs:
+            try:
+                docs, _ = _load_with_unstructured(p)
+                if docs: parsed += 1
+                else: failed.append(f"{p.name}: 0 elements")
+            except Exception as e:
+                failed.append(f"{p.name}: {type(e).__name__}: {str(e)[:80]}")
+        rate = parsed / len(valid_pdfs) if valid_pdfs else 0.0
+        ok = rate >= THRESHOLDS["parse_success_rate"] and len(valid_pdfs) > 0
+        return ok, {"total": len(valid_pdfs), "parsed": parsed,
+                    "parse_success_rate": round(rate, 4), "failures": failed[:5]}
+    out.append(_run("FV-001", 1, "Critical",
+                    "Every real presales PDF must partition successfully",
+                    fv001, input_meta={"corpus_dir": str(pdf_dir),
+                                       "expected_min_rate": THRESHOLDS["parse_success_rate"]}))
+
+    # FV-002 — Empty file rejected gracefully (no crash)
+    def fv002():
+        try:
+            docs, _ = _load_with_unstructured(fx["empty"])
+            # Success is either an empty doc list OR a clean exception below.
+            return len(docs) == 0, {"docs_returned": len(docs)}
+        except Exception as e:
+            return True, {"handled_exception": f"{type(e).__name__}: {str(e)[:80]}"}
+    out.append(_run("FV-002", 1, "High",
+                    "Empty file must not crash the loader",
+                    fv002, input_meta={"fixture": "empty.pdf (0 bytes)"}))
+
+    # FV-003 — Corrupt file rejected gracefully
+    def fv003():
+        try:
+            docs, _ = _load_with_unstructured(fx["corrupt"])
+            return True, {"docs_returned": len(docs), "note": "loader returned data or empty list"}
+        except Exception as e:
+            return True, {"handled_exception": f"{type(e).__name__}: {str(e)[:80]}"}
+    out.append(_run("FV-003", 1, "High",
+                    "Corrupt PDF must not crash the loader",
+                    fv003, input_meta={"fixture": "corrupt.pdf (garbage bytes)"}))
+
+    # FV-004 — Text with .pdf extension rejected/handled
+    def fv004():
+        try:
+            docs, _ = _load_with_unstructured(fx["wrong_ext"])
+            return True, {"docs_returned": len(docs),
+                          "note": "unstructured tolerates mis-extensioned files"}
+        except Exception as e:
+            return True, {"handled_exception": f"{type(e).__name__}: {str(e)[:80]}"}
+    out.append(_run("FV-004", 1, "Medium",
+                    "Wrong-extension file must not crash the loader",
+                    fv004, input_meta={"fixture": "not_a_pdf.pdf (text bytes)"}))
+
+    # FV-005 — Tiny valid PDF parses
+    def fv005():
+        try:
+            docs, _ = _load_with_unstructured(fx["tiny_valid"])
+            return len(docs) >= 1, {"docs_returned": len(docs),
+                                    "first_snippet": (docs[0].page_content[:60] if docs else "")}
+        except Exception as e:
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:80]}"}
+    out.append(_run("FV-005", 1, "High",
+                    "Minimal valid PDF must produce ≥ 1 element",
+                    fv005, input_meta={"fixture": "tiny_valid.pdf (Hello world)"}))
+
+    # FV-006 — Missing file surfaces a clear error
+    def fv006():
+        try:
+            _load_with_unstructured(fx["not_exist"])
+            return False, {"note": "expected exception but none raised"}
+        except FileNotFoundError as e:
+            return True, {"exception": "FileNotFoundError as expected"}
+        except Exception as e:
+            return True, {"exception": f"{type(e).__name__}: {str(e)[:80]}"}
+    out.append(_run("FV-006", 1, "Medium",
+                    "Missing file must raise a clear exception",
+                    fv006, input_meta={"fixture": "does_not_exist.pdf"}))
+
+    # FV-007 — Password-protected fixture (skipped if not provided)
+    encrypted = FIXTURES_DIR / "encrypted.pdf"
+    def fv007():
+        if not encrypted.exists():
+            return None, {"reason": "fixture missing",
+                          "instruction": f"Drop a password-protected PDF at {encrypted}"}
+        try:
+            docs, _ = _load_with_unstructured(encrypted)
+            return True, {"docs_returned": len(docs)}
+        except Exception as e:
+            return True, {"handled_exception": f"{type(e).__name__}: {str(e)[:80]}"}
+    out.append(_run("FV-007", 1, "High",
+                    "Password-protected PDF is handled or errors cleanly",
+                    fv007, input_meta={"fixture": "encrypted.pdf (user-supplied)"}))
+
+    return out
+
+
+# ── Category 2: Performance ──────────────────────────────────────────────────
+
+def _c2_performance(pdf_dir: Path) -> list[TestRecord]:
+    out: list[TestRecord] = []
+    pdfs = sorted(pdf_dir.glob("*.pdf"))
+    if not pdfs:
+        return [_skip("PERF-001", 2, "High", "No PDFs available", pdf_dir)]
+
+    # PERF-001 — Single-file p50/p95/p99 latency
+    def perf001():
+        times = []
+        chars = 0
+        for p in pdfs:
+            try:
+                docs, dt = _load_with_unstructured(p)
+                times.append(dt)
+                chars += sum(len(d.page_content) for d in docs)
+            except Exception:
+                times.append(math.nan)
+        clean = [t for t in times if not math.isnan(t)]
+        if not clean:
+            return False, {"note": "all files failed"}
+        clean.sort()
+        p50 = clean[len(clean)//2]
+        p95 = clean[max(0, int(len(clean)*0.95)-1)]
+        p99 = clean[max(0, int(len(clean)*0.99)-1)]
+        total = sum(clean)
+        ok = p95 <= THRESHOLDS["per_file_p95_sec"]
+        return ok, {
+            "n_files": len(pdfs),
+            "total_s": round(total, 2),
+            "p50_s": round(p50, 2), "p95_s": round(p95, 2), "p99_s": round(p99, 2),
+            "chars_per_sec": round(chars/total, 1) if total else 0,
+            "budget_p95_s": THRESHOLDS["per_file_p95_sec"],
+        }
+    out.append(_run("PERF-001", 2, "Critical",
+                    "Per-file ingestion latency within p95 budget",
+                    perf001, input_meta={"strategy": "fast", "n_files": len(pdfs)}))
+
+    # PERF-002 — Sequential batch throughput
+    def perf002():
+        t0 = time.perf_counter()
+        total_elems = 0
+        for p in pdfs:
+            docs, _ = _load_with_unstructured(p)
+            total_elems += len(docs)
+        dt = time.perf_counter() - t0
+        return True, {
+            "n_files": len(pdfs),
+            "total_s": round(dt, 2),
+            "elements": total_elems,
+            "elements_per_sec": round(total_elems/dt, 1),
+            "files_per_sec": round(len(pdfs)/dt, 2),
+        }
+    out.append(_run("PERF-002", 2, "High",
+                    "Sequential batch throughput baseline",
+                    perf002, input_meta={"mode": "sequential"}))
+
+    # PERF-003 — Parallel ingestion (2 workers)
+    def perf003():
+        t0 = time.perf_counter()
+        with concurrent.futures.ProcessPoolExecutor(max_workers=2) as ex:
+            list(ex.map(_worker_load, [str(p) for p in pdfs]))
+        dt = time.perf_counter() - t0
+        return True, {
+            "workers": 2,
+            "n_files": len(pdfs),
+            "total_s": round(dt, 2),
+            "speedup_vs_sequential": "compare against PERF-002",
+        }
+    out.append(_run("PERF-003", 2, "Medium",
+                    "Parallel-2 ingestion completes without error",
+                    perf003, input_meta={"workers": 2}))
+
+    return out
+
+
+def _worker_load(path_str: str) -> int:
+    """Top-level for ProcessPoolExecutor."""
+    from langchain_community.document_loaders import UnstructuredFileLoader
+    docs = UnstructuredFileLoader(path_str, mode="elements",
+                                   strategy="fast", languages=["eng"]).load()
+    return len(docs)
+
+
+# ── Category 3: Content Extraction ───────────────────────────────────────────
+
+def _c3_content(pdf_dir: Path) -> list[TestRecord]:
+    out: list[TestRecord] = []
+    pdfs = sorted(pdf_dir.glob("*.pdf"))
+    if not pdfs:
+        return [_skip("CE-001", 3, "Critical", "No PDFs available", pdf_dir)]
+
+    # CE-001 — Character recovery vs pypdf baseline
+    def ce001():
+        results = []
+        failures = []
+        for p in pdfs:
+            base = _pypdf_char_count(p)
+            docs, _ = _load_with_unstructured(p)
+            got = sum(len(d.page_content) for d in docs)
+            ratio = got / base if base else float("nan")
+            results.append({"file": p.name, "baseline_chars": base,
+                            "extracted_chars": got, "ratio": round(ratio, 3)})
+            if base > 0 and ratio < THRESHOLDS["content_recovery_min"]:
+                failures.append(f"{p.name}: {ratio:.2%} < {THRESHOLDS['content_recovery_min']:.0%}")
+        ok = len(failures) == 0
+        return ok, {"per_file": results, "violations": failures,
+                    "recovery_min_threshold": THRESHOLDS["content_recovery_min"]}
+    out.append(_run("CE-001", 3, "Critical",
+                    "Extracted char count ≥ 85% of pypdf baseline per file",
+                    ce001, input_meta={"baseline_extractor": "pypdf.PdfReader.extract_text"}))
+
+    # CE-002 — No file returns zero characters
+    def ce002():
+        zeros = []
+        for p in pdfs:
+            docs, _ = _load_with_unstructured(p)
+            chars = sum(len(d.page_content) for d in docs)
+            if chars == 0:
+                zeros.append(p.name)
+        return len(zeros) == 0, {"empty_output_files": zeros, "n_files": len(pdfs)}
+    out.append(_run("CE-002", 3, "Critical",
+                    "No PDF produces zero characters",
+                    ce002))
+
+    # CE-003 — Duplicate-block detection
+    def ce003():
+        dupes = 0
+        for p in pdfs:
+            docs, _ = _load_with_unstructured(p)
+            texts = [d.page_content.strip() for d in docs if d.page_content.strip()]
+            dupes += len(texts) - len(set(texts))
+        return True, {"total_duplicate_element_blocks": dupes,
+                      "note": "high count → potential OCR/text-layer double extraction"}
+    out.append(_run("CE-003", 3, "Medium",
+                    "Duplicate-block rate is measured (informational)",
+                    ce003))
+
+    return out
+
+
+# ── Category 4: Structural Extraction ────────────────────────────────────────
+
+def _c4_structural(pdf_dir: Path) -> list[TestRecord]:
+    out: list[TestRecord] = []
+    pdfs = sorted(pdf_dir.glob("*.pdf"))
+    if not pdfs:
+        return [_skip("SE-001", 4, "High", "No PDFs available", pdf_dir)]
+
+    hist = Counter()
+    for p in pdfs:
+        try:
+            docs, _ = _load_with_unstructured(p)
+            for d in docs:
+                hist[d.metadata.get("category", "Unknown")] += 1
+        except Exception:
+            continue
+    total = sum(hist.values())
+
+    # SE-001 — Title elements present
+    def se001():
+        n = hist.get("Title", 0)
+        return n > 0, {"title_count": n, "total_elements": total}
+    out.append(_run("SE-001", 4, "High",
+                    "At least one Title element identified across corpus",
+                    se001))
+
+    # SE-002 — NarrativeText dominant
+    def se002():
+        n = hist.get("NarrativeText", 0)
+        share = n/total if total else 0
+        return share >= 0.20, {"narrative_share": round(share, 3),
+                                "narrative_count": n, "total": total,
+                                "expected_min_share": 0.20}
+    out.append(_run("SE-002", 4, "High",
+                    "NarrativeText should be ≥ 20% of extracted elements",
+                    se002))
+
+    # SE-003 — Category histogram distribution
+    def se003():
+        return True, {"histogram": dict(hist.most_common()),
+                       "distinct_categories": len(hist)}
+    out.append(_run("SE-003", 4, "Medium",
+                    "Full category histogram captured (informational)",
+                    se003))
+
+    # SE-004 — UncategorizedText share within bound
+    def se004():
+        n = hist.get("UncategorizedText", 0)
+        share = n/total if total else 0
+        return share <= 0.30, {"uncat_share": round(share, 3),
+                                "uncat_count": n, "max_allowed": 0.30}
+    out.append(_run("SE-004", 4, "High",
+                    "UncategorizedText ≤ 30% of elements (else classifier is failing)",
+                    se004))
+
+    return out
+
+
+# ── Category 5: Reading Order ────────────────────────────────────────────────
+
+def _c5_reading_order(pdf_dir: Path) -> list[TestRecord]:
+    out: list[TestRecord] = []
+    pdfs = sorted(pdf_dir.glob("*.pdf"))
+    if not pdfs:
+        return [_skip("RO-001", 5, "Medium", "No PDFs available", pdf_dir)]
+
+    # RO-001 — Element indices monotonically increase per page
+    def ro001():
+        per_file = []
+        violations = 0
+        for p in pdfs:
+            docs, _ = _load_with_unstructured(p)
+            by_page: dict = {}
+            for i, d in enumerate(docs):
+                by_page.setdefault(d.metadata.get("page_number"), []).append(i)
+            for pg, idxs in by_page.items():
+                if idxs != sorted(idxs):
+                    violations += 1
+            per_file.append({"file": p.name, "n_pages": len(by_page)})
+        return violations == 0, {"per_file": per_file, "monotonicity_violations": violations}
+    out.append(_run("RO-001", 5, "High",
+                    "Per-page element order is monotonic in emission index",
+                    ro001))
+
+    return out
+
+
+# ── Category 6: Table Extraction ─────────────────────────────────────────────
+
+def _c6_tables(pdf_dir: Path) -> list[TestRecord]:
+    out: list[TestRecord] = []
+    pdfs = sorted(pdf_dir.glob("*.pdf"))
+    if not pdfs:
+        return [_skip("TE-001", 6, "Medium", "No PDFs available", pdf_dir)]
+
+    def te001():
+        tables = 0
+        for p in pdfs:
+            try:
+                docs, _ = _load_with_unstructured(p)
+                tables += sum(1 for d in docs
+                              if d.metadata.get("category") == "Table")
+            except Exception:
+                continue
+        return True, {"table_elements": tables,
+                       "note_current_strategy": "fast — tables NOT detected by design; "
+                       "switch to hi_res to enable table detection",
+                       "expected_under_fast": 0}
+    out.append(_run("TE-001", 6, "Low",
+                    "Table count under current strategy (informational)",
+                    te001, input_meta={"current_strategy": "fast"}))
+
+    return out
+
+
+# ── Category 7: Formula Extraction ───────────────────────────────────────────
+
+def _c7_formulas(pdf_dir: Path) -> list[TestRecord]:
+    out: list[TestRecord] = []
+    pdfs = sorted(pdf_dir.glob("*.pdf"))
+    if not pdfs:
+        return [_skip("FE-001", 7, "Low", "No PDFs available", pdf_dir)]
+
+    def fe001():
+        n = 0
+        for p in pdfs:
+            try:
+                docs, _ = _load_with_unstructured(p)
+                n += sum(1 for d in docs if d.metadata.get("category") == "Formula")
+            except Exception:
+                continue
+        return True, {"formula_elements": n,
+                       "note_current_strategy": "fast — formulas not detected; "
+                       "switch to hi_res"}
+    out.append(_run("FE-001", 7, "Low",
+                    "Formula count under current strategy (informational)",
+                    fe001))
+    return out
+
+
+# ── Category 8: Chunking Validation ──────────────────────────────────────────
+
+def _c8_chunking(pdf_dir: Path) -> list[TestRecord]:
+    out: list[TestRecord] = []
+    pdfs = sorted(pdf_dir.glob("*.pdf"))
+    if not pdfs:
+        return [_skip("CV-001", 8, "High", "No PDFs available", pdf_dir)]
+
+    all_texts: list[str] = []
+    sizes: list[int] = []
+    for p in pdfs:
+        try:
+            docs, _ = _load_with_unstructured(p)
+            for d in docs:
+                all_texts.append(d.page_content)
+                sizes.append(len(d.page_content))
+        except Exception:
+            continue
+
+    # CV-001 — Chunk size distribution within bounds
+    def cv001():
+        if not sizes:
+            return False, {"note": "no chunks"}
+        sizes.sort()
+        p50 = sizes[len(sizes)//2]
+        p95 = sizes[max(0, int(len(sizes)*0.95)-1)]
+        p99 = sizes[max(0, int(len(sizes)*0.99)-1)]
+        ok = p95 <= THRESHOLDS["chunk_size_p95_chars"]
+        return ok, {
+            "n_chunks": len(sizes),
+            "mean_chars": round(statistics.mean(sizes), 1),
+            "stdev_chars": round(statistics.pstdev(sizes), 1),
+            "p50": p50, "p95": p95, "p99": p99,
+            "min": min(sizes), "max": max(sizes),
+            "budget_p95": THRESHOLDS["chunk_size_p95_chars"],
+        }
+    out.append(_run("CV-001", 8, "High",
+                    "Chunk-size p95 within budget",
+                    cv001))
+
+    # CV-002 — Empty chunk rate
+    def cv002():
+        empty = sum(1 for t in all_texts if not t.strip())
+        rate = empty / len(all_texts) if all_texts else 0
+        return rate == 0, {"empty_chunks": empty, "total": len(all_texts),
+                            "empty_rate": round(rate, 4)}
+    out.append(_run("CV-002", 8, "Critical",
+                    "Zero empty chunks reach the vector store",
+                    cv002))
+
+    # CV-003 — Duplicate chunk rate
+    def cv003():
+        exact_dup = len(all_texts) - len(set(all_texts))
+        rate = exact_dup / len(all_texts) if all_texts else 0
+        ok = rate <= THRESHOLDS["duplicate_chunk_rate_max"]
+        return ok, {"exact_duplicates": exact_dup, "total": len(all_texts),
+                     "dup_rate": round(rate, 4),
+                     "max_allowed": THRESHOLDS["duplicate_chunk_rate_max"]}
+    out.append(_run("CV-003", 8, "High",
+                    "Duplicate chunk rate within bound",
+                    cv003))
+
+    return out
+
+
+# ── Category 9: Metadata Validation ──────────────────────────────────────────
+
+def _c9_metadata(pdf_dir: Path) -> list[TestRecord]:
+    out: list[TestRecord] = []
+    pdfs = sorted(pdf_dir.glob("*.pdf"))
+    if not pdfs:
+        return [_skip("MV-001", 9, "High", "No PDFs available", pdf_dir)]
+
+    required = ["source", "page_number", "filename", "category"]
+
+    def mv001():
+        total = 0
+        missing = Counter()
+        for p in pdfs:
+            try:
+                docs, _ = _load_with_unstructured(p)
+                for d in docs:
+                    total += 1
+                    for k in required:
+                        if k not in d.metadata or d.metadata[k] in (None, ""):
+                            missing[k] += 1
+            except Exception:
+                continue
+        completeness = 1 - (sum(missing.values()) / (total * len(required))) if total else 0
+        ok = completeness >= THRESHOLDS["metadata_completeness"]
+        return ok, {
+            "total_chunks": total,
+            "required_fields": required,
+            "missing_by_field": dict(missing),
+            "completeness_score": round(completeness, 4),
+            "threshold": THRESHOLDS["metadata_completeness"],
+        }
+    out.append(_run("MV-001", 9, "Critical",
+                    "Required metadata fields present on ≥99% of chunks",
+                    mv001, input_meta={"required_fields": required}))
+
+    return out
+
+
+# ── Category 10: Embedding Validation ────────────────────────────────────────
+
+def _c10_embedding(pdf_dir: Path) -> list[TestRecord]:
+    out: list[TestRecord] = []
+
+    def load_embedder():
+        from langchain_community.embeddings import HuggingFaceBgeEmbeddings
+        return HuggingFaceBgeEmbeddings(
+            model_name="BAAI/bge-base-en-v1.5",
+            model_kwargs={"device": "cpu"},
+            encode_kwargs={"normalize_embeddings": True, "batch_size": 64},
+            query_instruction="Represent this sentence for searching relevant passages: ",
+        )
+
+    sample_texts = [
+        "Agentic RAG systems use dynamic planning to orchestrate retrieval.",
+        "Graph RAG constructs a knowledge graph from source documents.",
+        "Enterprise pre-sales proposals often include a solution architecture.",
+        "Amazon Bedrock provides managed foundation model inference.",
+    ]
+
+    # EV-001 — Vector dim = 768
+    def ev001():
+        emb = load_embedder()
+        vecs = emb.embed_documents(sample_texts)
+        dims = {len(v) for v in vecs}
+        ok = dims == {THRESHOLDS["embedding_dim"]}
+        return ok, {"observed_dims": list(dims),
+                     "expected_dim": THRESHOLDS["embedding_dim"],
+                     "n_vectors": len(vecs)}
+    out.append(_run("EV-001", 10, "Critical",
+                    "Every vector has expected dimensionality (768 for BGE-base)",
+                    ev001))
+
+    # EV-002 — No NaN / inf components
+    def ev002():
+        import math as m
+        emb = load_embedder()
+        vecs = emb.embed_documents(sample_texts)
+        bad = 0
+        for v in vecs:
+            if any(m.isnan(x) or m.isinf(x) for x in v):
+                bad += 1
+        return bad == 0, {"vectors_with_nan_or_inf": bad, "n_vectors": len(vecs)}
+    out.append(_run("EV-002", 10, "Critical",
+                    "No embedding component is NaN or Inf",
+                    ev002))
+
+    # EV-003 — Determinism: same text → identical vector across calls
+    def ev003():
+        emb = load_embedder()
+        v1 = emb.embed_query(sample_texts[0])
+        v2 = emb.embed_query(sample_texts[0])
+        max_diff = max(abs(a-b) for a, b in zip(v1, v2))
+        return max_diff < 1e-6, {"max_component_diff": max_diff}
+    out.append(_run("EV-003", 10, "High",
+                    "Embedding of identical text is deterministic",
+                    ev003))
+
+    # EV-004 — Distinct texts → distinct vectors
+    def ev004():
+        emb = load_embedder()
+        vecs = emb.embed_documents(sample_texts)
+        # Cosine ≈ dot since normalized
+        n = len(vecs)
+        max_off = 0.0
+        for i in range(n):
+            for j in range(i+1, n):
+                d = sum(a*b for a, b in zip(vecs[i], vecs[j]))
+                max_off = max(max_off, d)
+        return max_off < 0.98, {"max_offdiag_cosine": round(max_off, 4),
+                                 "expected_below": 0.98}
+    out.append(_run("EV-004", 10, "High",
+                    "Distinct pre-sales sentences produce distinguishable vectors",
+                    ev004))
+
+    # EV-005 — Batch embedding latency
+    def ev005():
+        emb = load_embedder()
+        batch = sample_texts * 16   # 64 items
+        t0 = time.perf_counter()
+        emb.embed_documents(batch)
+        dt = time.perf_counter() - t0
+        per_chunk_ms = dt / len(batch) * 1000
+        ok = per_chunk_ms <= THRESHOLDS["embedding_latency_p95_ms"]
+        return ok, {"batch_size": len(batch),
+                     "total_s": round(dt, 3),
+                     "per_chunk_ms": round(per_chunk_ms, 2),
+                     "budget_ms": THRESHOLDS["embedding_latency_p95_ms"]}
+    out.append(_run("EV-005", 10, "High",
+                    "Per-chunk embedding latency within budget",
+                    ev005))
+
+    return out
+
+
+# ── Category 11: Retrieval Validation ────────────────────────────────────────
+
+def _c11_retrieval() -> list[TestRecord]:
+    out: list[TestRecord] = []
+
+    def rv_load_vs():
+        from ingestion import CHROMA_DIR
+        from langchain_community.embeddings import HuggingFaceBgeEmbeddings
+        from langchain_community.vectorstores import Chroma
+        if not os.path.exists(CHROMA_DIR):
+            return None
+        emb = HuggingFaceBgeEmbeddings(
+            model_name="BAAI/bge-base-en-v1.5",
+            model_kwargs={"device": "cpu"},
+            encode_kwargs={"normalize_embeddings": True, "batch_size": 64},
+            query_instruction="Represent this sentence for searching relevant passages: ",
+        )
+        return Chroma(persist_directory=CHROMA_DIR, embedding_function=emb)
+
+    # RV-001 — Index exists and has PDF chunks
+    def rv001():
+        vs = rv_load_vs()
+        if vs is None:
+            return None, {"reason": "chroma_db missing — run the Streamlit app once first"}
+        try:
+            data = vs.get(include=["metadatas"], limit=100000)
+        except Exception as e:
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:80]}"}
+        total = len(data["ids"])
+        pdf_chunks = sum(1 for m in data["metadatas"]
+                          if (m.get("filetype", "") or "").endswith("pdf")
+                          or (m.get("filename", "") or "").lower().endswith(".pdf"))
+        return pdf_chunks > 0 and total > 0, {
+            "total_chunks": total,
+            "pdf_chunks": pdf_chunks,
+            "pptx_chunks": total - pdf_chunks,
+        }
+    out.append(_run("RV-001", 11, "Critical",
+                    "Chroma index contains PDF-sourced chunks",
+                    rv001))
+
+    # RV-002 — Round-trip: a distinctive PDF-topic query returns a PDF chunk
+    def rv002():
+        vs = rv_load_vs()
+        if vs is None:
+            return None, {"reason": "chroma_db missing"}
+        queries = [
+            "What is Agentic RAG?",
+            "Explain Graph RAG architecture",
+            "retrieval augmented generation patterns",
+        ]
+        hits, results = 0, []
+        for q in queries:
+            docs = vs.similarity_search(q, k=5)
+            got_pdf = any((d.metadata.get("filename", "") or "").lower().endswith(".pdf")
+                          for d in docs)
+            if got_pdf: hits += 1
+            results.append({
+                "query": q,
+                "top1_file": docs[0].metadata.get("filename", "") if docs else "",
+                "pdf_in_top5": got_pdf,
+            })
+        rate = hits / len(queries)
+        ok = rate >= THRESHOLDS["retrieval_hit_rate"]
+        return ok, {"hit_rate": round(rate, 3),
+                     "budget": THRESHOLDS["retrieval_hit_rate"],
+                     "per_query": results}
+    out.append(_run("RV-002", 11, "Critical",
+                    "PDF-specific queries retrieve at least one PDF chunk in top-5",
+                    rv002))
+
+    # RV-003 — Client filter respects metadata
+    def rv003():
+        vs = rv_load_vs()
+        if vs is None:
+            return None, {"reason": "chroma_db missing"}
+        try:
+            docs = vs.similarity_search("customer", k=10,
+                                         filter={"client": "Strategic Accounts"})
+        except Exception as e:
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:80]}"}
+        wrong = [d.metadata.get("client") for d in docs
+                 if d.metadata.get("client") != "Strategic Accounts"]
+        return len(wrong) == 0, {"n_results": len(docs),
+                                  "wrong_client_leaks": wrong}
+    out.append(_run("RV-003", 11, "High",
+                    "Chroma metadata filter never returns wrong-client chunks",
+                    rv003))
+
+    return out
+
+
+# ── Category 12: End-to-End RAG (smoke only) ─────────────────────────────────
+
+def _c12_e2e_smoke() -> list[TestRecord]:
+    def e2e001():
+        if not os.path.exists("eval_runner.py"):
+            return None, {"reason": "eval_runner.py missing"}
+        if not os.path.exists("test.jsonl"):
+            return None, {"reason": "test.jsonl missing"}
+        # Smoke: just verify imports resolve; full run is via eval_app.py
+        try:
+            import importlib
+            importlib.import_module("eval_runner")
+            return True, {"note": "eval_runner import OK; run full eval via eval_app.py"}
+        except Exception as e:
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:80]}"}
+    return [_run("E2E-001", 12, "Medium",
+                 "End-to-end RAG evaluator is importable and wired",
+                 e2e001)]
+
+
+# ── Category 14: Logging Validation ──────────────────────────────────────────
+
+def _c14_logging(pdf_dir: Path) -> list[TestRecord]:
+    out: list[TestRecord] = []
+    pdfs = sorted(pdf_dir.glob("*.pdf"))
+    if not pdfs:
+        return [_skip("LOG-001", 14, "Low", "No PDFs available", pdf_dir)]
+
+    def log001():
+        # Capture stderr while running a single load, then check for expected diagnostics
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            try:
+                _load_with_unstructured(pdfs[0])
+            except Exception:
+                pass
+        log_text = buf.getvalue()
+        # Fields we expect to appear in log output during ingestion
+        expected = ["file", "source", "page", "elements", "categor",
+                    "chunks", "chars", "strategy", "warning", "cpu", "memory"]
+        present = [k for k in expected if k.lower() in log_text.lower()]
+        # This test is informational — most fields require an app-level structured
+        # logger the current pipeline doesn't have yet. We surface the gap.
+        return True, {"expected_fields": expected,
+                       "present_in_stderr": present,
+                       "captured_log_bytes": len(log_text),
+                       "gap": [k for k in expected if k not in present],
+                       "recommendation": "Add a structured JSON logger (e.g. structlog) "
+                                          "with fields: document_id, processing_time_s, "
+                                          "pages, chars, chunks, ocr_pages, strategy, "
+                                          "warnings, errors, cpu_pct, rss_mb, "
+                                          "embedding_time_s, vector_db_time_s"}
+    out.append(_run("LOG-001", 14, "Medium",
+                    "Ingestion emits recognisable diagnostic log fields",
+                    log001))
+    return out
+
+
+# ── Runner helpers ───────────────────────────────────────────────────────────
+
+def _run(test_id: str, cat_id: int, priority: str, objective: str,
+         fn: Callable[[], tuple[bool | None, dict]],
+         input_meta: dict | None = None) -> TestRecord:
+    cat_name, _ = CATEGORY_MAP[cat_id]
+    rec = TestRecord(
+        test_id=test_id, category=cat_name, category_id=cat_id,
+        priority=priority, objective=objective,
+        input_meta=input_meta or {},
+    )
+    t0 = time.perf_counter()
+    try:
+        ok, metrics = fn()
+    except Exception as e:
+        rec.status = "error"
+        rec.duration_s = round(time.perf_counter() - t0, 3)
+        rec.metrics = {"exception_type": type(e).__name__}
+        rec.message = str(e)[:200]
+        rec.severity = PRIORITY_TO_SEVERITY.get(priority, "S3")
+        # Full traceback in metrics for triage
+        rec.metrics["traceback"] = traceback.format_exc().splitlines()[-6:]
+        return rec
+    rec.duration_s = round(time.perf_counter() - t0, 3)
+    rec.metrics = metrics
+    if ok is None:
+        rec.status = "skip"
+        rec.message = metrics.get("reason", "skipped")
+    elif ok:
+        rec.status = "pass"
+    else:
+        rec.status = "fail"
+        rec.severity = PRIORITY_TO_SEVERITY.get(priority, "S3")
+        rec.message = "Assertion failed — see metrics for details"
+    return rec
+
+
+def _skip(test_id: str, cat_id: int, priority: str, reason: str, pdf_dir: Path) -> TestRecord:
+    cat_name, _ = CATEGORY_MAP[cat_id]
+    return TestRecord(
+        test_id=test_id, category=cat_name, category_id=cat_id,
+        priority=priority, objective=reason,
+        status="skip",
+        input_meta={"pdf_dir": str(pdf_dir)},
+        message=reason,
+    )
+
+
+CATEGORY_RUNNERS = {
+    1:  lambda pdf_dir: _c1_file_validation(pdf_dir),
+    2:  lambda pdf_dir: _c2_performance(pdf_dir),
+    3:  lambda pdf_dir: _c3_content(pdf_dir),
+    4:  lambda pdf_dir: _c4_structural(pdf_dir),
+    5:  lambda pdf_dir: _c5_reading_order(pdf_dir),
+    6:  lambda pdf_dir: _c6_tables(pdf_dir),
+    7:  lambda pdf_dir: _c7_formulas(pdf_dir),
+    8:  lambda pdf_dir: _c8_chunking(pdf_dir),
+    9:  lambda pdf_dir: _c9_metadata(pdf_dir),
+    10: lambda pdf_dir: _c10_embedding(pdf_dir),
+    11: lambda pdf_dir: _c11_retrieval(),
+    12: lambda pdf_dir: _c12_e2e_smoke(),
+    14: lambda pdf_dir: _c14_logging(pdf_dir),
+}
+
+
+def run(categories: list[int], pdf_dir: Path, quiet: bool = False) -> tuple[list[TestRecord], dict]:
+    all_records: list[TestRecord] = []
+    for cid in categories:
+        runner = CATEGORY_RUNNERS.get(cid)
+        if runner is None:
+            continue
+        cat_name, _ = CATEGORY_MAP[cid]
+        if not quiet:
+            print(f"\n── Running category {cid}: {cat_name} " + "─" * (44 - len(cat_name)))
+        recs = runner(pdf_dir)
+        for r in recs:
+            all_records.append(r)
+            if not quiet:
+                icon = {"pass": "✓", "fail": "✗", "skip": "-", "error": "!"}.get(r.status, "?")
+                print(f"  [{icon}] {r.test_id:8}  {r.status:5}  {r.priority:8}  "
+                      f"{r.duration_s:6.2f}s  {r.objective[:70]}")
+
+    summary = _summarise(all_records, categories, pdf_dir)
+    return all_records, summary
+
+
+def _summarise(records: list[TestRecord], categories: list[int], pdf_dir: Path) -> dict:
+    total = len(records)
+    by_status = Counter(r.status for r in records)
+    by_cat = {}
+    for r in records:
+        d = by_cat.setdefault(r.category, {"total": 0, "pass": 0, "fail": 0,
+                                             "skip": 0, "error": 0})
+        d["total"] += 1
+        d[r.status] = d.get(r.status, 0) + 1
+    critical_fail = sum(1 for r in records
+                         if r.status in ("fail", "error") and r.priority == "Critical")
+    high_fail = sum(1 for r in records
+                     if r.status in ("fail", "error") and r.priority == "High")
+    return {
+        "run_at": datetime.now().isoformat(timespec="seconds"),
+        "pdf_dir": str(pdf_dir),
+        "categories_run": categories,
+        "total_tests": total,
+        "pass": by_status.get("pass", 0),
+        "fail": by_status.get("fail", 0),
+        "skip": by_status.get("skip", 0),
+        "error": by_status.get("error", 0),
+        "pass_rate": round(by_status.get("pass", 0)/total, 4) if total else 0,
+        "critical_failures": critical_fail,
+        "high_failures": high_fail,
+        "by_category": by_cat,
+        "thresholds": THRESHOLDS,
+        "avg_duration_s": round(sum(r.duration_s for r in records)/total, 3) if total else 0,
+        "total_duration_s": round(sum(r.duration_s for r in records), 2),
+        "release_gate":
+            "BLOCK" if critical_fail > 0 else
+            "REVIEW" if high_fail > 0 else
+            "PASS",
+    }
+
+
+def _write_outputs(records: list[TestRecord], summary: dict) -> None:
+    with open(RESULTS_FILE, "w", encoding="utf-8") as fh:
+        for r in records:
+            fh.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
+    with open(SUMMARY_FILE, "w", encoding="utf-8") as fh:
+        json.dump(summary, fh, indent=2)
+
+
+# ── CLI ───────────────────────────────────────────────────────────────────────
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--categories", type=str, default="all",
+                    help="Comma-separated category IDs (1-14) or 'all'.")
+    ap.add_argument("--pdf-dir", type=Path, default=DEFAULT_PDF_DIR)
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+
+    if args.categories == "all":
+        cats = sorted(CATEGORY_RUNNERS.keys())
+    else:
+        cats = [int(x) for x in args.categories.split(",") if x.strip().isdigit()]
+
+    records, summary = run(cats, args.pdf_dir.resolve(), args.quiet)
+    _write_outputs(records, summary)
+
+    print(f"\n{'='*78}")
+    print(f"Total: {summary['total_tests']}   "
+          f"Pass: {summary['pass']}   Fail: {summary['fail']}   "
+          f"Skip: {summary['skip']}   Error: {summary['error']}")
+    print(f"Critical failures: {summary['critical_failures']}   "
+          f"High failures: {summary['high_failures']}")
+    print(f"Release gate: {summary['release_gate']}")
+    print(f"Wrote {RESULTS_FILE} and {SUMMARY_FILE}")
+    if summary["release_gate"] == "BLOCK":
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

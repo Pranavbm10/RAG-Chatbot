@@ -1,0 +1,215 @@
+﻿.\.venv\Scripts\python.exe : C:\Users\Aniruddha.Mishra\
+Downloads\RAG-Chatbot\analyze_unstructured.py:28: 
+DeprecationWarning: `langchain-community` is being 
+sunset and is no longer actively maintained. See https:
+//github.com/langchain-ai/langchain-community/issues/67
+4 for details and migration guidance toward standalone 
+integration packages.
+At line:2 char:1
++ .\.venv\Scripts\python.exe -u 
+analyze_unstructured.py --strategy hi_r ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (C:\Users\ 
+   Anirud...ation packages.:String) [], RemoteExcepti  
+  on
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  from langchain_community.document_loaders import 
+UnstructuredFileLoader
+
+=== UnstructuredFileLoader pipeline analysis ===
+  dir       : C:\Users\Aniruddha.Mishra\Downloads\RAG-Chatbot\dummy_data\PDFs
+  strategy  : hi_res
+  mode      : elements
+  files     : 6
+------------------------------------------------------------------------------
+file                                                     elems    chars     sec
+------------------------------------------------------------------------------
+C:\Users\Aniruddha.Mishra\Downloads\RAG-Chatbot\analyze
+_unstructured.py:60: LangChainDeprecationWarning: The 
+class `UnstructuredFileLoader` was deprecated in 
+LangChain 0.2.8 and will be removed in 1.0. An updated 
+version of the class exists in the 
+`langchain-unstructured package and should be used 
+instead. To use it run `pip install -U 
+`langchain-unstructured` and import as `from 
+`langchain_unstructured import UnstructuredLoader``.
+  loader = UnstructuredFileLoader(
+Warning: No languages specified, defaulting to English.
+Agentic RAG.pdf                                            235    30825   38.18
+Warning: No languages specified, defaulting to English.
+Graph RAG.pdf                                             1296   362632  365.62
+Warning: No languages specified, defaulting to English.
+RAG (trends, archtecture and use cases).pdf                186    45302   44.39
+Warning: No languages specified, defaulting to English.
+RAG( Patterns Balancing Retrieval ).pdf                    101    29166   22.61
+Cannot set non-stroke color: /'R23' is an invalid 
+float value
+Cannot set non-stroke color: /'R32' is an invalid 
+float value
+Cannot set non-stroke color: /'R23' is an invalid 
+float value
+Cannot set non-stroke color: /'R32' is an invalid 
+float value
+Cannot set non-stroke color: /'R37' is an invalid 
+float value
+Cannot set non-stroke color: /'R40' is an invalid 
+float value
+Cannot set non-stroke color: /'R40' is an invalid 
+float value
+Cannot set non-stroke color: /'R43' is an invalid 
+float value
+Cannot set non-stroke color: /'R48' is an invalid 
+float value
+Cannot set non-stroke color: /'R50' is an invalid 
+float value
+Cannot set non-stroke color: /'R48' is an invalid 
+float value
+Cannot set non-stroke color: /'R50' is an invalid 
+float value
+Cannot set non-stroke color: /'R51' is an invalid 
+float value
+Cannot set non-stroke color: /'R53' is an invalid 
+float value
+Cannot set non-stroke color: /'R53' is an invalid 
+float value
+Cannot set non-stroke color: /'R55' is an invalid 
+float value
+Cannot set non-stroke color: /'R65' is an invalid 
+float value
+Cannot set non-stroke color: /'R68' is an invalid 
+float value
+Cannot set non-stroke color: /'R65' is an invalid 
+float value
+Cannot set non-stroke color: /'R68' is an invalid 
+float value
+Cannot set non-stroke color: /'R69' is an invalid 
+float value
+Cannot set non-stroke color: /'R71' is an invalid 
+float value
+Cannot set non-stroke color: /'R71' is an invalid 
+float value
+Cannot set non-stroke color: /'R73' is an invalid 
+float value
+Cannot set non-stroke color: /'R75' is an invalid 
+float value
+Cannot set non-stroke color: /'R77' is an invalid 
+float value
+Cannot set non-stroke color: /'R75' is an invalid 
+float value
+Cannot set non-stroke color: /'R77' is an invalid 
+float value
+Cannot set non-stroke color: /'R78' is an invalid 
+float value
+Cannot set non-stroke color: /'R80' is an invalid 
+float value
+Cannot set non-stroke color: /'R80' is an invalid 
+float value
+Cannot set non-stroke color: /'R82' is an invalid 
+float value
+Warning: No languages specified, defaulting to English.
+Cannot set non-stroke color: /'R23' is an invalid 
+float value
+Cannot set non-stroke color: /'R32' is an invalid 
+float value
+Cannot set non-stroke color: /'R23' is an invalid 
+float value
+Cannot set non-stroke color: /'R32' is an invalid 
+float value
+Cannot set non-stroke color: /'R37' is an invalid 
+float value
+Cannot set non-stroke color: /'R40' is an invalid 
+float value
+Cannot set non-stroke color: /'R40' is an invalid 
+float value
+Cannot set non-stroke color: /'R43' is an invalid 
+float value
+Cannot set non-stroke color: /'R48' is an invalid 
+float value
+Cannot set non-stroke color: /'R50' is an invalid 
+float value
+Cannot set non-stroke color: /'R48' is an invalid 
+float value
+Cannot set non-stroke color: /'R50' is an invalid 
+float value
+Cannot set non-stroke color: /'R51' is an invalid 
+float value
+Cannot set non-stroke color: /'R53' is an invalid 
+float value
+Cannot set non-stroke color: /'R53' is an invalid 
+float value
+Cannot set non-stroke color: /'R55' is an invalid 
+float value
+Cannot set non-stroke color: /'R65' is an invalid 
+float value
+Cannot set non-stroke color: /'R68' is an invalid 
+float value
+Cannot set non-stroke color: /'R65' is an invalid 
+float value
+Cannot set non-stroke color: /'R68' is an invalid 
+float value
+Cannot set non-stroke color: /'R69' is an invalid 
+float value
+Cannot set non-stroke color: /'R71' is an invalid 
+float value
+Cannot set non-stroke color: /'R71' is an invalid 
+float value
+Cannot set non-stroke color: /'R73' is an invalid 
+float value
+Cannot set non-stroke color: /'R75' is an invalid 
+float value
+Cannot set non-stroke color: /'R77' is an invalid 
+float value
+Cannot set non-stroke color: /'R75' is an invalid 
+float value
+Cannot set non-stroke color: /'R77' is an invalid 
+float value
+Cannot set non-stroke color: /'R78' is an invalid 
+float value
+Cannot set non-stroke color: /'R80' is an invalid 
+float value
+Cannot set non-stroke color: /'R80' is an invalid 
+float value
+Cannot set non-stroke color: /'R82' is an invalid 
+float value
+Retrieval-Augmented Generation(enhanced PDF structure r    314    57625   72.99
+Warning: No languages specified, defaulting to English.
+Retrival-Augmented generation.pdf                          155    55728   86.73
+------------------------------------------------------------------------------
+TOTAL                                                     2287   581278  630.53
+
+=== Element-type histogram (across all files) ===
+  ListItem                905 ( 39.6%)  ###############
+  NarrativeText           555 ( 24.3%)  #########
+  UncategorizedText       334 ( 14.6%)  #####
+  Title                   201 (  8.8%)  ###
+  Image                   151 (  6.6%)  ##
+  Footer                   83 (  3.6%)  #
+  Header                   27 (  1.2%)  
+  Table                    15 (  0.7%)  
+  FigureCaption            10 (  0.4%)  
+  Formula                   6 (  0.3%)  
+
+=== Per-file element categories ===
+  Agentic RAG.pdf
+      Image=79, NarrativeText=67, ListItem=46, Title=24, UncategorizedText=11, Header=6, FigureCaption=2
+  Graph RAG.pdf
+      ListItem=801, NarrativeText=171, UncategorizedText=131, Title=89, Footer=73, Image=20, Formula=6, Header=2, Table=2, FigureCaption=1
+  RAG (trends, archtecture and use cases).pdf
+      NarrativeText=81, UncategorizedText=48, Title=20, Image=16, Header=13, Table=5, ListItem=3
+  RAG( Patterns Balancing Retrieval ).pdf
+      NarrativeText=51, ListItem=20, Title=19, UncategorizedText=4, Header=2, Table=2, Image=2, FigureCaption=1
+  Retrieval-Augmented Generation(enhanced PDF structure recognition).pdf
+      UncategorizedText=139, NarrativeText=63, ListItem=33, Image=30, Title=24, Footer=10, Table=6, FigureCaption=5, Header=4
+  Retrival-Augmented generation.pdf
+      NarrativeText=122, Title=25, Image=4, ListItem=2, FigureCaption=1, UncategorizedText=1
+
+=== Sample: first element of first file ===
+Warning: No languages specified, defaulting to English.
+  source   : C:\Users\Aniruddha.Mishra\Downloads\RAG-Chatbot\dummy_data\PDFs\Agentic RAG.pdf
+  category : NarrativeText
+  page#    : 1
+  metadata : ['source', 'detection_class_prob', 'is_extracted', 'coordinates', 'last_modified', 'filetype', 'languages', 'page_number', 'file_directory', 'filename', 'category', 'element_id']
+  content  : 'International Journal of Computer Trends and Technology'
+
