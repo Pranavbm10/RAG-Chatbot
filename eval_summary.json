@@ -1,23 +1,23 @@
 {
-  "run_at": "2026-06-22T11:40:59.780416",
+  "run_at": "2026-06-28T15:08:01.961319",
   "n_queries": 15,
   "k": 5,
-  "relevance_mode": "llm",
-  "mrr": 0.7778,
-  "ndcg_at_k": 0.8521,
-  "avg_judge_score": 4.6,
-  "avg_keyword_recall": 0.7238,
+  "relevance_mode": "keyword",
+  "mrr": 1.0,
+  "ndcg_at_k": 1.0,
+  "avg_judge_score": 4.4667,
+  "avg_keyword_recall": 0.75,
   "score_distribution": {
     "1": 0,
     "2": 0,
-    "3": 2,
+    "3": 3,
     "4": 2,
-    "5": 11
+    "5": 10
   },
   "per_category": {
     "General Electric": {
-      "avg_judge": 5.0,
-      "avg_kw_recall": 0.786,
+      "avg_judge": 4.5,
+      "avg_kw_recall": 0.821,
       "n": 4
     },
     "Google Alphabet": {
@@ -27,17 +27,17 @@
     },
     "Apple": {
       "avg_judge": 4.333,
-      "avg_kw_recall": 0.833,
+      "avg_kw_recall": 0.792,
       "n": 3
     },
     "Amazon AWS": {
       "avg_judge": 4.0,
-      "avg_kw_recall": 0.708,
+      "avg_kw_recall": 0.75,
       "n": 3
     },
     "Microsoft": {
       "avg_judge": 5.0,
-      "avg_kw_recall": 0.5,
+      "avg_kw_recall": 0.625,
       "n": 2
     }
   }

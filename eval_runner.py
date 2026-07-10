@@ -42,7 +42,7 @@ import argparse
 from datetime import datetime, timedelta
 
 from dotenv import load_dotenv
-from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_community.embeddings import HuggingFaceBgeEmbeddings
 from langchain_community.vectorstores import Chroma
 from langchain_groq import ChatGroq
 
@@ -78,7 +78,12 @@ def _load_vs_and_llm() -> tuple:
         )
         sys.exit(1)
 
-    embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+    embeddings = HuggingFaceBgeEmbeddings(
+        model_name="BAAI/bge-base-en-v1.5",
+        model_kwargs={"device": "cpu"},
+        encode_kwargs={"normalize_embeddings": True, "batch_size": 64},
+        query_instruction="Represent this sentence for searching relevant passages: ",
+    )
     vs = Chroma(persist_directory=CHROMA_DIR, embedding_function=embeddings)
     llm = ChatGroq(
         model_name="openai/gpt-oss-120b", temperature=0.0, streaming=False
