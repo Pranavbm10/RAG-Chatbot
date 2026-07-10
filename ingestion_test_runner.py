@@ -10,7 +10,7 @@ Pipeline under test:
   PDF → File Validation → Unstructured Extraction → Text Cleaning
       → Chunking → Metadata Generation → Embedding → Chroma → Retrieval
 
-Covered categories (14):
+Covered categories (15):
   1  File Validation
   2  Performance
   3  Content Extraction
@@ -25,12 +25,15 @@ Covered categories (14):
  12  End-to-End RAG (delegated to eval_runner.py; smoke test only here)
  13  Edge Cases (mixed into 1/3/5)
  14  Logging Validation
+ 15  DOCX Extraction (dedicated python-docx path parity with PDF)
 
 Usage:
     python ingestion_test_runner.py                        # run all categories
     python ingestion_test_runner.py --categories 1,2,3     # subset
+    python ingestion_test_runner.py --categories 15        # DOCX only
     python ingestion_test_runner.py --quiet
     python ingestion_test_runner.py --pdf-dir ./dummy_data/PDFs
+    python ingestion_test_runner.py --docx-dir ./dummy_data/DOCX
 """
 
 from __future__ import annotations
@@ -62,6 +65,7 @@ RESULTS_FILE  = "ingestion_test_results.jsonl"
 SUMMARY_FILE  = "ingestion_test_summary.json"
 FIXTURES_DIR  = Path("./test_fixtures")
 DEFAULT_PDF_DIR = Path("./dummy_data/PDFs")
+DEFAULT_DOCX_DIR = Path("./dummy_data/DOCX")
 
 # ── Test record ───────────────────────────────────────────────────────────────
 
@@ -96,6 +100,7 @@ CATEGORY_MAP: dict[int, tuple[str, str]] = {
     12: ("End-to-End RAG",         "Full pipeline smoke test (delegated to eval_runner)"),
     13: ("Edge Cases",             "Mixed into categories 1, 3, 5"),
     14: ("Logging Validation",     "Ingestion emits expected diagnostic fields"),
+    15: ("DOCX Extraction",        "Dedicated DOCX loader parses cleanly and indexes with parity to PDF"),
 }
 
 PRIORITY_TO_SEVERITY = {
@@ -163,6 +168,41 @@ def _ensure_fixtures() -> dict[str, Path]:
     return fx
 
 
+def _ensure_docx_fixtures() -> dict[str, Path]:
+    """Synthesise trivial edge-case DOCX files — DOCX equivalent of `_ensure_fixtures()`.
+    A valid DOCX is a ZIP; the `corrupt` fixture is a broken zip header so the
+    partitioner rejects cleanly rather than crashing.
+    """
+    FIXTURES_DIR.mkdir(exist_ok=True)
+    fx = {
+        "empty":         FIXTURES_DIR / "empty.docx",
+        "corrupt":       FIXTURES_DIR / "corrupt.docx",
+        "wrong_ext":     FIXTURES_DIR / "not_a_docx.docx",
+        "tiny_valid":    FIXTURES_DIR / "tiny_valid.docx",
+        "not_exist":     FIXTURES_DIR / "does_not_exist.docx",
+    }
+    if not fx["empty"].exists():
+        fx["empty"].write_bytes(b"")
+    if not fx["corrupt"].exists():
+        # DOCX is a ZIP; "PK\x03\x04" is the local-file-header magic — truncating
+        # after that byte-forces a clean ZipError inside python-docx.
+        fx["corrupt"].write_bytes(b"PK\x03\x04random garbage \x00\xff\x01not a real docx")
+    if not fx["wrong_ext"].exists():
+        fx["wrong_ext"].write_bytes(b"This is a plain text file with a .docx extension.\n" * 20)
+    if not fx["tiny_valid"].exists():
+        try:
+            from docx import Document as _Doc
+            d = _Doc()
+            d.add_paragraph("Hello RAG DOCX world")
+            d.save(fx["tiny_valid"])
+        except Exception:
+            # python-docx unavailable — leave fixture missing; tests that need
+            # it will surface a clear skip/error reason.
+            pass
+    # deliberately leave `not_exist` absent
+    return fx
+
+
 # ── Timed loader helpers ─────────────────────────────────────────────────────
 
 def _load_with_unstructured(path: Path, strategy: str = "fast") -> tuple[list, float]:
@@ -186,6 +226,31 @@ def _pypdf_char_count(path: Path) -> int:
     try:
         reader = PdfReader(str(path))
         return sum(len(p.extract_text() or "") for p in reader.pages)
+    except Exception:
+        return 0
+
+
+def _load_with_unstructured_docx(path: Path) -> tuple[list, float]:
+    """Load a single DOCX via `UnstructuredWordDocumentLoader` — the same
+    backend `ingestion.load_docx_documents` uses. Returns raw element-mode
+    output (no `chunking_strategy`) so structural tests can inspect element
+    categories directly, matching the PDF test-runner style.
+    """
+    from langchain_community.document_loaders import UnstructuredWordDocumentLoader
+    loader = UnstructuredWordDocumentLoader(
+        str(path), mode="elements", strategy="fast", languages=["eng"],
+    )
+    t0 = time.perf_counter()
+    docs = loader.load()
+    return docs, time.perf_counter() - t0
+
+
+def _docx2txt_char_count(path: Path) -> int:
+    """Ground-truth DOCX text length via docx2txt (independent extractor).
+    Mirrors `_pypdf_char_count` for the DOCX pipeline."""
+    try:
+        import docx2txt
+        return len(docx2txt.process(str(path)) or "")
     except Exception:
         return 0
 
@@ -927,6 +992,243 @@ def _c14_logging(pdf_dir: Path) -> list[TestRecord]:
     return out
 
 
+# ── Category 15: DOCX Extraction ─────────────────────────────────────────────
+# Mirrors the PDF categories but exercises the dedicated python-docx path
+# added in `ingestion.load_docx_documents()`. Tests read raw element output
+# (no `chunking_strategy`) so structural checks can inspect `category`
+# directly — same pattern as PDF categories 4/8/9.
+#
+# DOCX-specific latency budget: python-docx is pure-Python XML parsing, so
+# ~10s per file is generous. If files legitimately exceed this the budget
+# should be revisited, not bypassed.
+DOCX_LATENCY_BUDGET_S = 10.0
+
+
+def _c15_docx(docx_dir: Path) -> list[TestRecord]:
+    out: list[TestRecord] = []
+    fx = _ensure_docx_fixtures()
+
+    valid_docs = sorted(docx_dir.glob("*.docx")) if docx_dir.exists() else []
+
+    # DX-001 — Every real DOCX must partition successfully
+    def dx001():
+        if not valid_docs:
+            return None, {"reason": f"no .docx files under {docx_dir}"}
+        parsed, failed = 0, []
+        for p in valid_docs:
+            try:
+                docs, _ = _load_with_unstructured_docx(p)
+                if docs:
+                    parsed += 1
+                else:
+                    failed.append(f"{p.name}: 0 elements")
+            except Exception as e:
+                failed.append(f"{p.name}: {type(e).__name__}: {str(e)[:80]}")
+        rate = parsed / len(valid_docs)
+        ok = rate >= THRESHOLDS["parse_success_rate"]
+        return ok, {"total": len(valid_docs), "parsed": parsed,
+                    "parse_success_rate": round(rate, 4), "failures": failed[:5]}
+    out.append(_run("DX-001", 15, "Critical",
+                    "Every real DOCX must partition successfully",
+                    dx001, input_meta={"corpus_dir": str(docx_dir),
+                                       "expected_min_rate": THRESHOLDS["parse_success_rate"]}))
+
+    # DX-002 — Content recovery vs docx2txt ground-truth
+    def dx002():
+        if not valid_docs:
+            return None, {"reason": f"no .docx files under {docx_dir}"}
+        results, failures = [], []
+        for p in valid_docs:
+            base = _docx2txt_char_count(p)
+            try:
+                docs, _ = _load_with_unstructured_docx(p)
+            except Exception as e:
+                failures.append(f"{p.name}: partition failure {type(e).__name__}")
+                continue
+            got = sum(len(d.page_content) for d in docs)
+            ratio = got / base if base else float("nan")
+            results.append({"file": p.name, "baseline_chars": base,
+                            "extracted_chars": got, "ratio": round(ratio, 3)})
+            if base > 0 and ratio < THRESHOLDS["content_recovery_min"]:
+                failures.append(f"{p.name}: {ratio:.2%} < {THRESHOLDS['content_recovery_min']:.0%}")
+        ok = len(failures) == 0
+        return ok, {"per_file": results, "violations": failures,
+                    "recovery_min_threshold": THRESHOLDS["content_recovery_min"],
+                    "baseline_extractor": "docx2txt"}
+    out.append(_run("DX-002", 15, "Critical",
+                    "Extracted char count ≥ 85% of docx2txt baseline per file",
+                    dx002, input_meta={"baseline_extractor": "docx2txt.process"}))
+
+    # DX-003 — Per-file p95 ingest latency (tight budget for DOCX)
+    def dx003():
+        if not valid_docs:
+            return None, {"reason": f"no .docx files under {docx_dir}"}
+        times = []
+        for p in valid_docs:
+            try:
+                _, dt = _load_with_unstructured_docx(p)
+                times.append(dt)
+            except Exception:
+                times.append(math.nan)
+        clean = [t for t in times if not math.isnan(t)]
+        if not clean:
+            return False, {"note": "all files failed"}
+        clean.sort()
+        p95 = clean[max(0, int(len(clean)*0.95)-1)]
+        ok = p95 <= DOCX_LATENCY_BUDGET_S
+        return ok, {"n_files": len(valid_docs), "p95_s": round(p95, 2),
+                    "budget_p95_s": DOCX_LATENCY_BUDGET_S,
+                    "all_times_s": [round(t, 3) for t in clean]}
+    out.append(_run("DX-003", 15, "High",
+                    f"DOCX per-file p95 ingest ≤ {DOCX_LATENCY_BUDGET_S}s",
+                    dx003))
+
+    # Gather all raw elements ONCE for the shared-corpus tests below
+    # (avoid re-parsing per test).
+    all_elements: list = []
+    if valid_docs:
+        for p in valid_docs:
+            try:
+                docs, _ = _load_with_unstructured_docx(p)
+                # Attach filename explicitly — some downstream tests rely on it.
+                for d in docs:
+                    d.metadata.setdefault("filename", p.name)
+                    d.metadata.setdefault("source", str(p))
+                all_elements.extend(docs)
+            except Exception:
+                continue
+
+    # DX-004 — Headings classified as Title
+    def dx004():
+        if not all_elements:
+            return None, {"reason": "no elements extracted"}
+        titles = sum(1 for d in all_elements if d.metadata.get("category") == "Title")
+        return titles > 0, {"title_count": titles,
+                            "total_elements": len(all_elements)}
+    out.append(_run("DX-004", 15, "High",
+                    "At least one Title element identified in DOCX corpus",
+                    dx004))
+
+    # DX-005 — Tables detected as Table elements
+    def dx005():
+        if not all_elements:
+            return None, {"reason": "no elements extracted"}
+        tables = sum(1 for d in all_elements if d.metadata.get("category") == "Table")
+        return tables > 0, {"table_count": tables,
+                            "total_elements": len(all_elements),
+                            "note": "at least one Table expected per fixture"}
+    out.append(_run("DX-005", 15, "High",
+                    "Tables in DOCX corpus are detected as Table elements",
+                    dx005))
+
+    # DX-006 — Bullet lists preserved as ListItem elements
+    def dx006():
+        if not all_elements:
+            return None, {"reason": "no elements extracted"}
+        list_items = sum(1 for d in all_elements
+                         if d.metadata.get("category") == "ListItem")
+        return list_items > 0, {"list_item_count": list_items,
+                                "total_elements": len(all_elements)}
+    out.append(_run("DX-006", 15, "High",
+                    "Bullet list items preserved as ListItem elements",
+                    dx006))
+
+    # DX-007 — Zero empty chunks
+    def dx007():
+        if not all_elements:
+            return None, {"reason": "no elements extracted"}
+        empty = sum(1 for d in all_elements if not d.page_content.strip())
+        return empty == 0, {"empty_chunks": empty, "total": len(all_elements)}
+    out.append(_run("DX-007", 15, "Critical",
+                    "Zero empty chunks reach the vector store from DOCX",
+                    dx007))
+
+    # DX-008 — Duplicate chunk rate ≤ 10% (same contract as PDF CV-003)
+    def dx008():
+        if not all_elements:
+            return None, {"reason": "no elements extracted"}
+        texts = [d.page_content for d in all_elements]
+        exact_dup = len(texts) - len(set(texts))
+        rate = exact_dup / len(texts) if texts else 0
+        ok = rate <= THRESHOLDS["duplicate_chunk_rate_max"]
+        return ok, {"exact_duplicates": exact_dup, "total": len(texts),
+                    "dup_rate": round(rate, 4),
+                    "max_allowed": THRESHOLDS["duplicate_chunk_rate_max"]}
+    out.append(_run("DX-008", 15, "High",
+                    "DOCX duplicate chunk rate within bound",
+                    dx008))
+
+    # DX-009 — Required metadata present on every chunk
+    def dx009():
+        if not all_elements:
+            return None, {"reason": "no elements extracted"}
+        required = ["source", "filename", "category"]
+        total, missing = 0, Counter()
+        for d in all_elements:
+            total += 1
+            for k in required:
+                if k not in d.metadata or d.metadata[k] in (None, ""):
+                    missing[k] += 1
+        completeness = 1 - (sum(missing.values()) / (total * len(required))) if total else 0
+        ok = completeness >= THRESHOLDS["metadata_completeness"]
+        return ok, {"total_chunks": total, "required_fields": required,
+                    "missing_by_field": dict(missing),
+                    "completeness_score": round(completeness, 4),
+                    "threshold": THRESHOLDS["metadata_completeness"]}
+    out.append(_run("DX-009", 15, "High",
+                    "Required metadata fields present on ≥99% of DOCX chunks",
+                    dx009, input_meta={"required_fields": ["source", "filename", "category"]}))
+
+    # DX-010 — End-to-end round-trip: a DOCX-specific query returns a DOCX chunk
+    def dx010():
+        try:
+            from ingestion import CHROMA_DIR
+            from langchain_community.embeddings import HuggingFaceBgeEmbeddings
+            from langchain_community.vectorstores import Chroma
+        except Exception as e:
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:80]}"}
+        if not os.path.exists(CHROMA_DIR):
+            return None, {"reason": "chroma_db missing — run the Streamlit app once "
+                                     "so the index is built with the DOCX loader"}
+        emb = HuggingFaceBgeEmbeddings(
+            model_name="BAAI/bge-base-en-v1.5",
+            model_kwargs={"device": "cpu"},
+            encode_kwargs={"normalize_embeddings": True, "batch_size": 64},
+            query_instruction="Represent this sentence for searching relevant passages: ",
+        )
+        vs = Chroma(persist_directory=CHROMA_DIR, embedding_function=emb)
+        # Queries target the two synthetic fixture topics.
+        queries = [
+            "AWS cloud migration statement of work scope and deliverables",
+            "Azure OpenAI enterprise rollout private endpoint architecture",
+        ]
+        hits, per_query = 0, []
+        for q in queries:
+            try:
+                docs = vs.similarity_search(q, k=5)
+            except Exception as e:
+                per_query.append({"query": q,
+                                   "error": f"{type(e).__name__}: {str(e)[:80]}"})
+                continue
+            got_docx = any((d.metadata.get("filename", "") or "").lower().endswith(".docx")
+                           for d in docs)
+            if got_docx:
+                hits += 1
+            per_query.append({"query": q,
+                              "top1_file": docs[0].metadata.get("filename", "") if docs else "",
+                              "docx_in_top5": got_docx})
+        rate = hits / len(queries) if queries else 0
+        ok = rate >= THRESHOLDS["retrieval_hit_rate"]
+        return ok, {"hit_rate": round(rate, 3),
+                    "budget": THRESHOLDS["retrieval_hit_rate"],
+                    "per_query": per_query}
+    out.append(_run("DX-010", 15, "Critical",
+                    "DOCX-specific queries retrieve at least one DOCX chunk in top-5",
+                    dx010))
+
+    return out
+
+
 # ── Runner helpers ───────────────────────────────────────────────────────────
 
 def _run(test_id: str, cat_id: int, priority: str, objective: str,
@@ -976,23 +1278,26 @@ def _skip(test_id: str, cat_id: int, priority: str, reason: str, pdf_dir: Path) 
 
 
 CATEGORY_RUNNERS = {
-    1:  lambda pdf_dir: _c1_file_validation(pdf_dir),
-    2:  lambda pdf_dir: _c2_performance(pdf_dir),
-    3:  lambda pdf_dir: _c3_content(pdf_dir),
-    4:  lambda pdf_dir: _c4_structural(pdf_dir),
-    5:  lambda pdf_dir: _c5_reading_order(pdf_dir),
-    6:  lambda pdf_dir: _c6_tables(pdf_dir),
-    7:  lambda pdf_dir: _c7_formulas(pdf_dir),
-    8:  lambda pdf_dir: _c8_chunking(pdf_dir),
-    9:  lambda pdf_dir: _c9_metadata(pdf_dir),
-    10: lambda pdf_dir: _c10_embedding(pdf_dir),
-    11: lambda pdf_dir: _c11_retrieval(),
-    12: lambda pdf_dir: _c12_e2e_smoke(),
-    14: lambda pdf_dir: _c14_logging(pdf_dir),
+    # All runners accept (pdf_dir, docx_dir); each uses only what it needs.
+    1:  lambda pdf_dir, docx_dir: _c1_file_validation(pdf_dir),
+    2:  lambda pdf_dir, docx_dir: _c2_performance(pdf_dir),
+    3:  lambda pdf_dir, docx_dir: _c3_content(pdf_dir),
+    4:  lambda pdf_dir, docx_dir: _c4_structural(pdf_dir),
+    5:  lambda pdf_dir, docx_dir: _c5_reading_order(pdf_dir),
+    6:  lambda pdf_dir, docx_dir: _c6_tables(pdf_dir),
+    7:  lambda pdf_dir, docx_dir: _c7_formulas(pdf_dir),
+    8:  lambda pdf_dir, docx_dir: _c8_chunking(pdf_dir),
+    9:  lambda pdf_dir, docx_dir: _c9_metadata(pdf_dir),
+    10: lambda pdf_dir, docx_dir: _c10_embedding(pdf_dir),
+    11: lambda pdf_dir, docx_dir: _c11_retrieval(),
+    12: lambda pdf_dir, docx_dir: _c12_e2e_smoke(),
+    14: lambda pdf_dir, docx_dir: _c14_logging(pdf_dir),
+    15: lambda pdf_dir, docx_dir: _c15_docx(docx_dir),
 }
 
 
-def run(categories: list[int], pdf_dir: Path, quiet: bool = False) -> tuple[list[TestRecord], dict]:
+def run(categories: list[int], pdf_dir: Path, docx_dir: Path,
+        quiet: bool = False) -> tuple[list[TestRecord], dict]:
     all_records: list[TestRecord] = []
     for cid in categories:
         runner = CATEGORY_RUNNERS.get(cid)
@@ -1001,7 +1306,7 @@ def run(categories: list[int], pdf_dir: Path, quiet: bool = False) -> tuple[list
         cat_name, _ = CATEGORY_MAP[cid]
         if not quiet:
             print(f"\n── Running category {cid}: {cat_name} " + "─" * (44 - len(cat_name)))
-        recs = runner(pdf_dir)
+        recs = runner(pdf_dir, docx_dir)
         for r in recs:
             all_records.append(r)
             if not quiet:
@@ -1009,11 +1314,12 @@ def run(categories: list[int], pdf_dir: Path, quiet: bool = False) -> tuple[list
                 print(f"  [{icon}] {r.test_id:8}  {r.status:5}  {r.priority:8}  "
                       f"{r.duration_s:6.2f}s  {r.objective[:70]}")
 
-    summary = _summarise(all_records, categories, pdf_dir)
+    summary = _summarise(all_records, categories, pdf_dir, docx_dir)
     return all_records, summary
 
 
-def _summarise(records: list[TestRecord], categories: list[int], pdf_dir: Path) -> dict:
+def _summarise(records: list[TestRecord], categories: list[int],
+               pdf_dir: Path, docx_dir: Path) -> dict:
     total = len(records)
     by_status = Counter(r.status for r in records)
     by_cat = {}
@@ -1029,6 +1335,7 @@ def _summarise(records: list[TestRecord], categories: list[int], pdf_dir: Path) 
     return {
         "run_at": datetime.now().isoformat(timespec="seconds"),
         "pdf_dir": str(pdf_dir),
+        "docx_dir": str(docx_dir),
         "categories_run": categories,
         "total_tests": total,
         "pass": by_status.get("pass", 0),
@@ -1062,8 +1369,10 @@ def _write_outputs(records: list[TestRecord], summary: dict) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--categories", type=str, default="all",
-                    help="Comma-separated category IDs (1-14) or 'all'.")
+                    help="Comma-separated category IDs (1-15) or 'all'.")
     ap.add_argument("--pdf-dir", type=Path, default=DEFAULT_PDF_DIR)
+    ap.add_argument("--docx-dir", type=Path, default=DEFAULT_DOCX_DIR,
+                    help="Directory of .docx files for Category 15.")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
 
@@ -1072,7 +1381,8 @@ def main() -> None:
     else:
         cats = [int(x) for x in args.categories.split(",") if x.strip().isdigit()]
 
-    records, summary = run(cats, args.pdf_dir.resolve(), args.quiet)
+    records, summary = run(cats, args.pdf_dir.resolve(),
+                            args.docx_dir.resolve(), args.quiet)
     _write_outputs(records, summary)
 
     print(f"\n{'='*78}")

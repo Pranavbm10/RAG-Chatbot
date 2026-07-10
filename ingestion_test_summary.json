@@ -1,118 +1,23 @@
 {
-  "run_at": "2026-07-01T15:21:42",
+  "run_at": "2026-07-11T00:59:54",
   "pdf_dir": "C:\\Users\\Aniruddha.Mishra\\Downloads\\RAG-Chatbot\\dummy_data\\PDFs",
+  "docx_dir": "C:\\Users\\Aniruddha.Mishra\\Downloads\\RAG-Chatbot\\dummy_data\\DOCX",
   "categories_run": [
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    8,
-    9,
-    10,
-    11,
-    12,
-    14
+    15
   ],
-  "total_tests": 34,
-  "pass": 32,
+  "total_tests": 10,
+  "pass": 9,
   "fail": 1,
-  "skip": 1,
+  "skip": 0,
   "error": 0,
-  "pass_rate": 0.9412,
-  "critical_failures": 0,
-  "high_failures": 1,
+  "pass_rate": 0.9,
+  "critical_failures": 1,
+  "high_failures": 0,
   "by_category": {
-    "File Validation": {
-      "total": 7,
-      "pass": 6,
-      "fail": 0,
-      "skip": 1,
-      "error": 0
-    },
-    "Performance": {
-      "total": 3,
-      "pass": 3,
-      "fail": 0,
-      "skip": 0,
-      "error": 0
-    },
-    "Content Extraction": {
-      "total": 3,
-      "pass": 3,
-      "fail": 0,
-      "skip": 0,
-      "error": 0
-    },
-    "Structural Extraction": {
-      "total": 4,
-      "pass": 4,
-      "fail": 0,
-      "skip": 0,
-      "error": 0
-    },
-    "Reading Order": {
-      "total": 1,
-      "pass": 1,
-      "fail": 0,
-      "skip": 0,
-      "error": 0
-    },
-    "Table Extraction": {
-      "total": 1,
-      "pass": 1,
-      "fail": 0,
-      "skip": 0,
-      "error": 0
-    },
-    "Formula Extraction": {
-      "total": 1,
-      "pass": 1,
-      "fail": 0,
-      "skip": 0,
-      "error": 0
-    },
-    "Chunking Validation": {
-      "total": 3,
-      "pass": 2,
+    "DOCX Extraction": {
+      "total": 10,
+      "pass": 9,
       "fail": 1,
-      "skip": 0,
-      "error": 0
-    },
-    "Metadata Validation": {
-      "total": 1,
-      "pass": 1,
-      "fail": 0,
-      "skip": 0,
-      "error": 0
-    },
-    "Embedding Validation": {
-      "total": 5,
-      "pass": 5,
-      "fail": 0,
-      "skip": 0,
-      "error": 0
-    },
-    "Retrieval Validation": {
-      "total": 3,
-      "pass": 3,
-      "fail": 0,
-      "skip": 0,
-      "error": 0
-    },
-    "End-to-End RAG": {
-      "total": 1,
-      "pass": 1,
-      "fail": 0,
-      "skip": 0,
-      "error": 0
-    },
-    "Logging Validation": {
-      "total": 1,
-      "pass": 1,
-      "fail": 0,
       "skip": 0,
       "error": 0
     }
@@ -128,7 +33,7 @@
     "embedding_latency_p95_ms": 200.0,
     "retrieval_hit_rate": 0.9
   },
-  "avg_duration_s": 10.623,
-  "total_duration_s": 361.17,
-  "release_gate": "REVIEW"
+  "avg_duration_s": 4.565,
+  "total_duration_s": 45.65,
+  "release_gate": "BLOCK"
 }

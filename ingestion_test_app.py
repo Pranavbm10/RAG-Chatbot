@@ -41,6 +41,7 @@ CATEGORY_MAP = {
     11: "Retrieval Validation",
     12: "End-to-End RAG",
     14: "Logging Validation",
+    15: "DOCX Extraction",
 }
 
 STATUS_COLOR = {
@@ -220,6 +221,7 @@ with st.sidebar:
     )
 
     pdf_dir = st.text_input("PDF directory", value="./dummy_data/PDFs")
+    docx_dir = st.text_input("DOCX directory", value="./dummy_data/DOCX")
 
     st.markdown("<br>", unsafe_allow_html=True)
     run_btn = st.button("▶  Run Ingestion Tests", use_container_width=True)
@@ -228,10 +230,10 @@ with st.sidebar:
     <hr style="border:none;border-top:1px solid rgba(255,255,255,0.07);margin:12px 0;">
     <div style="font-size:0.72rem;color:#3E6E8A;line-height:1.6;padding:8px;">
         <strong style="color:#5BAADC;">What this suite verifies</strong><br>
-        14 categories × ~35 parameterised tests covering the full ingestion
+        15 categories × ~45 parameterised tests covering the full ingestion
         pipeline: file safety, latency budgets, text-recovery ratio, chunk-size
-        distribution, metadata completeness, embedding shape, and retrieval
-        round-trips.<br><br>
+        distribution, metadata completeness, embedding shape, retrieval
+        round-trips, and dedicated DOCX loader parity.<br><br>
         <strong style="color:#5BAADC;">Release gates</strong><br>
         <span style="color:#27AE60;">PASS</span>&nbsp;— no Critical/High failures<br>
         <span style="color:#E67E22;">REVIEW</span>&nbsp;— High failures present<br>
@@ -248,7 +250,9 @@ if run_btn:
         st.stop()
     cats_arg = ",".join(str(c) for c in selected_cats)
     cmd = [sys.executable, "ingestion_test_runner.py",
-           "--categories", cats_arg, "--pdf-dir", pdf_dir]
+           "--categories", cats_arg,
+           "--pdf-dir", pdf_dir,
+           "--docx-dir", docx_dir]
     prog = st.empty()
     prog.info(f"⏳ Running {len(selected_cats)} categor{'y' if len(selected_cats)==1 else 'ies'}. "
               "This can take several minutes on first run "
