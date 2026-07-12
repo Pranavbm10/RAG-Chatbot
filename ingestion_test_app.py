@@ -42,6 +42,7 @@ CATEGORY_MAP = {
     12: "End-to-End RAG",
     14: "Logging Validation",
     15: "DOCX Extraction",
+    16: "System & Edge Cases",
 }
 
 STATUS_COLOR = {

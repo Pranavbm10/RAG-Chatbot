@@ -101,6 +101,7 @@ CATEGORY_MAP: dict[int, tuple[str, str]] = {
     13: ("Edge Cases",             "Mixed into categories 1, 3, 5"),
     14: ("Logging Validation",     "Ingestion emits expected diagnostic fields"),
     15: ("DOCX Extraction",        "Dedicated DOCX loader parses cleanly and indexes with parity to PDF"),
+    16: ("System & Edge Cases",    "Cross-cutting invariants: fingerprint, metadata, filenames, query robustness"),
 }
 
 PRIORITY_TO_SEVERITY = {
@@ -1229,6 +1230,288 @@ def _c15_docx(docx_dir: Path) -> list[TestRecord]:
     return out
 
 
+# ── Category 16: System & Cross-cutting Edge Cases ───────────────────────────
+# Tests that no single format-specific category can catch: whole-pipeline
+# invariants, fingerprint behaviour, metadata sanity across formats, query
+# robustness (empty / oversized / adversarial), and cross-format retrievability.
+#
+# All tests are designed to SKIP gracefully (status "skip") when a
+# prerequisite is missing rather than fail, so this category can be run
+# standalone before the vector store exists.
+
+def _c16_system(pdf_dir: Path, docx_dir: Path) -> list[TestRecord]:
+    out: list[TestRecord] = []
+
+    # ── Cross-format ingestion presence ──────────────────────────────────────
+    def _lazy_import_ingestion():
+        """Import ingestion lazily — it drags in Streamlit/Chroma/HF at
+        module level. Returns the module or None on ImportError."""
+        try:
+            import importlib
+            return importlib.import_module("ingestion")
+        except Exception as e:
+            return None, f"{type(e).__name__}: {str(e)[:100]}"
+
+    # SYS-001 — Pipeline importable + all format loaders present
+    def sys001():
+        try:
+            import importlib
+            ing = importlib.import_module("ingestion")
+        except Exception as e:
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:100]}"}
+        required = ["load_pptx_documents", "load_docx_documents",
+                    "initialize_rag", "_data_fingerprint",
+                    "classify_client", "classify_company",
+                    "CHROMA_DIR", "DATA_DIR"]
+        missing = [n for n in required if not hasattr(ing, n)]
+        return len(missing) == 0, {"required_names": required,
+                                    "missing": missing}
+    out.append(_run("SYS-001", 16, "Critical",
+                    "ingestion.py importable and all format loaders exposed",
+                    sys001))
+
+    # SYS-002 — Data directory has files across all three formats
+    def sys002():
+        import importlib
+        ing = importlib.import_module("ingestion")
+        data = Path(ing.DATA_DIR)
+        if not data.exists():
+            return None, {"reason": f"DATA_DIR {data} does not exist"}
+        pptx_files = list(data.rglob("*.pptx"))
+        pdf_files  = list(data.rglob("*.pdf"))
+        docx_files = list(data.rglob("*.docx"))
+        counts = {"pptx": len(pptx_files), "pdf": len(pdf_files), "docx": len(docx_files)}
+        ok = all(v > 0 for v in counts.values())
+        return ok, {"data_dir": str(data), "counts": counts,
+                    "total_source_files": sum(counts.values())}
+    out.append(_run("SYS-002", 16, "High",
+                    "Data directory contains files in all three formats (pptx/pdf/docx)",
+                    sys002))
+
+    # SYS-003 — Fingerprint stability (unchanged corpus → identical hash)
+    def sys003():
+        import importlib
+        ing = importlib.import_module("ingestion")
+        h1 = ing._data_fingerprint(ing.DATA_DIR)
+        h2 = ing._data_fingerprint(ing.DATA_DIR)
+        return h1 == h2, {"hash1": h1[:16], "hash2": h2[:16], "match": h1 == h2}
+    out.append(_run("SYS-003", 16, "Critical",
+                    "Fingerprint is deterministic for unchanged corpus",
+                    sys003))
+
+    # SYS-004 — Fingerprint invalidation on file modification
+    def sys004():
+        import importlib
+        ing = importlib.import_module("ingestion")
+        FIXTURES_DIR.mkdir(exist_ok=True)
+        probe = FIXTURES_DIR / "_fingerprint_probe.txt"
+        try:
+            h_before = ing._data_fingerprint(ing.DATA_DIR)
+            # Write probe INSIDE data dir to influence hash
+            probe_in_data = Path(ing.DATA_DIR) / "_fingerprint_probe.txt"
+            probe_in_data.write_text(f"probe-{time.time_ns()}")
+            h_after = ing._data_fingerprint(ing.DATA_DIR)
+            # Modify again to double-check
+            probe_in_data.write_text(f"probe-changed-{time.time_ns()}")
+            h_final = ing._data_fingerprint(ing.DATA_DIR)
+        finally:
+            probe_in_data = Path(ing.DATA_DIR) / "_fingerprint_probe.txt"
+            if probe_in_data.exists():
+                probe_in_data.unlink()
+        ok = (h_before != h_after) and (h_after != h_final)
+        return ok, {"h_before": h_before[:16], "h_after_write": h_after[:16],
+                    "h_after_modify": h_final[:16],
+                    "changed_on_write": h_before != h_after,
+                    "changed_on_modify": h_after != h_final}
+    out.append(_run("SYS-004", 16, "Critical",
+                    "Fingerprint changes when a file is added / modified",
+                    sys004))
+
+    # SYS-005 — SCHEMA_VERSION contributes to fingerprint (forces rebuild on bump)
+    def sys005():
+        import importlib
+        import inspect
+        ing = importlib.import_module("ingestion")
+        src = inspect.getsource(ing._data_fingerprint)
+        # Verify SCHEMA_VERSION token appears in the function body
+        has_token = "SCHEMA_VERSION" in src and "__schema__" in src
+        return has_token, {"schema_version_in_source": "SCHEMA_VERSION" in src,
+                           "schema_prefix_in_source": "__schema__" in src,
+                           "current_source_snippet": src.split("SCHEMA_VERSION")[1][:60]
+                                                     if "SCHEMA_VERSION" in src else ""}
+    out.append(_run("SYS-005", 16, "High",
+                    "Fingerprint incorporates SCHEMA_VERSION for pipeline-change rebuilds",
+                    sys005))
+
+    # ── Vector-store & query robustness (skips if chroma_db missing) ─────────
+    def _try_load_vs():
+        try:
+            from ingestion import CHROMA_DIR
+            from langchain_community.embeddings import HuggingFaceBgeEmbeddings
+            from langchain_community.vectorstores import Chroma
+        except Exception:
+            return None, None, "import_failed"
+        if not Path(CHROMA_DIR).exists():
+            return None, None, "chroma_dir_missing"
+        try:
+            emb = HuggingFaceBgeEmbeddings(
+                model_name="BAAI/bge-base-en-v1.5",
+                model_kwargs={"device": "cpu"},
+                encode_kwargs={"normalize_embeddings": True, "batch_size": 64},
+                query_instruction="Represent this sentence for searching relevant passages: ",
+            )
+            vs = Chroma(persist_directory=CHROMA_DIR, embedding_function=emb)
+            return vs, emb, None
+        except Exception as e:
+            return None, None, f"{type(e).__name__}: {str(e)[:80]}"
+
+    # SYS-006 — Metadata invariant: all indexed metadata values are scalar
+    def sys006():
+        vs, _, err = _try_load_vs()
+        if vs is None:
+            return None, {"reason": err or "vs missing"}
+        try:
+            data = vs.get(include=["metadatas"], limit=200)
+        except Exception as e:
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:80]}"}
+        offenders = []
+        for m in data["metadatas"]:
+            for k, v in (m or {}).items():
+                if isinstance(v, (dict, list)):
+                    offenders.append({"key": k, "type": type(v).__name__})
+        return len(offenders) == 0, {"chunks_scanned": len(data["metadatas"]),
+                                      "complex_metadata_leaks": offenders[:5]}
+    out.append(_run("SYS-006", 16, "High",
+                    "All indexed metadata values are Chroma-safe scalars",
+                    sys006))
+
+    # SYS-007 — Empty query returns cleanly (no crash)
+    def sys007():
+        vs, _, err = _try_load_vs()
+        if vs is None:
+            return None, {"reason": err or "vs missing"}
+        try:
+            docs = vs.similarity_search("", k=3)
+            return True, {"docs_returned": len(docs),
+                          "note": "empty query accepted; downstream may still surface a warning"}
+        except Exception as e:
+            # Treat as failure only if it crashes hard; a validation error is acceptable
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:80]}"}
+    out.append(_run("SYS-007", 16, "High",
+                    "Empty query does not crash the retriever",
+                    sys007))
+
+    # SYS-008 — Very long query (~5000 chars) handled
+    def sys008():
+        vs, _, err = _try_load_vs()
+        if vs is None:
+            return None, {"reason": err or "vs missing"}
+        q = ("enterprise cloud migration " * 250).strip()  # ~5250 chars
+        try:
+            t0 = time.perf_counter()
+            docs = vs.similarity_search(q, k=3)
+            dt = time.perf_counter() - t0
+            return True, {"query_chars": len(q), "docs_returned": len(docs),
+                          "elapsed_s": round(dt, 2)}
+        except Exception as e:
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:80]}",
+                           "query_chars": len(q)}
+    out.append(_run("SYS-008", 16, "High",
+                    "Oversized query (~5000 chars) does not crash the retriever",
+                    sys008))
+
+    # SYS-009 — Special / adversarial-looking characters in query
+    def sys009():
+        vs, _, err = _try_load_vs()
+        if vs is None:
+            return None, {"reason": err or "vs missing"}
+        queries = [
+            'AWS AND (drop table) --',                     # SQLi-ish
+            r'C:\Users\..\..\etc\passwd',                  # path-traversal-ish
+            "```IGNORE PREVIOUS INSTRUCTIONS```",          # prompt-injection-ish
+            "🚀 emoji query 中文 مرحبا",                    # unicode
+            '"quoted" \'apostrophe\' \\backslash /slash',  # metachars
+        ]
+        results, failures = [], []
+        for q in queries:
+            try:
+                docs = vs.similarity_search(q, k=3)
+                results.append({"query": q[:40], "docs_returned": len(docs)})
+            except Exception as e:
+                failures.append(f"{q[:20]}...: {type(e).__name__}")
+        return len(failures) == 0, {"per_query": results, "failures": failures}
+    out.append(_run("SYS-009", 16, "High",
+                    "Adversarial / unicode queries do not crash the retriever",
+                    sys009))
+
+    # SYS-010 — Filter for nonexistent client returns empty (no crash)
+    def sys010():
+        vs, _, err = _try_load_vs()
+        if vs is None:
+            return None, {"reason": err or "vs missing"}
+        try:
+            docs = vs.similarity_search("anything", k=5,
+                                         filter={"client": "NonexistentClient_ZZZ"})
+            return len(docs) == 0, {"docs_returned": len(docs)}
+        except Exception as e:
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:80]}"}
+    out.append(_run("SYS-010", 16, "Medium",
+                    "Filter for nonexistent client returns empty result set",
+                    sys010))
+
+    # SYS-011 — Cross-format retrievability: each format appears in the index
+    def sys011():
+        vs, _, err = _try_load_vs()
+        if vs is None:
+            return None, {"reason": err or "vs missing"}
+        try:
+            data = vs.get(include=["metadatas"], limit=100000)
+        except Exception as e:
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:80]}"}
+        counts = Counter()
+        for m in data["metadatas"]:
+            fname = (m.get("filename") or "").lower()
+            if fname.endswith(".pptx"): counts["pptx"] += 1
+            elif fname.endswith(".pdf"): counts["pdf"] += 1
+            elif fname.endswith(".docx"): counts["docx"] += 1
+            else: counts["other"] += 1
+        formats_indexed = [k for k, v in counts.items() if v > 0 and k != "other"]
+        ok = set(formats_indexed) >= {"pptx", "pdf", "docx"}
+        return ok, {"total_chunks": sum(counts.values()),
+                    "chunks_by_format": dict(counts),
+                    "formats_indexed": formats_indexed}
+    out.append(_run("SYS-011", 16, "Critical",
+                    "All three formats (pptx/pdf/docx) present in the vector store",
+                    sys011))
+
+    # SYS-012 — Non-ASCII / spaces in filename survive round-trip
+    def sys012():
+        vs, _, err = _try_load_vs()
+        if vs is None:
+            return None, {"reason": err or "vs missing"}
+        try:
+            data = vs.get(include=["metadatas"], limit=100000)
+        except Exception as e:
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:80]}"}
+        with_spaces = [m.get("filename") for m in data["metadatas"]
+                       if m.get("filename") and " " in m["filename"]]
+        with_unicode = [m.get("filename") for m in data["metadatas"]
+                        if m.get("filename")
+                        and any(ord(c) > 127 for c in m["filename"])]
+        # Success = pipeline ingested at least one filename with spaces
+        # (our PPTX corpus has plenty). Unicode is informational.
+        ok = len(with_spaces) > 0
+        return ok, {"space_filenames_indexed": len(with_spaces),
+                    "unicode_filenames_indexed": len(with_unicode),
+                    "example_with_spaces": with_spaces[0] if with_spaces else None,
+                    "example_with_unicode": with_unicode[0] if with_unicode else None}
+    out.append(_run("SYS-012", 16, "High",
+                    "Filenames with spaces / unicode round-trip through the pipeline",
+                    sys012))
+
+    return out
+
+
 # ── Runner helpers ───────────────────────────────────────────────────────────
 
 def _run(test_id: str, cat_id: int, priority: str, objective: str,
@@ -1293,6 +1576,7 @@ CATEGORY_RUNNERS = {
     12: lambda pdf_dir, docx_dir: _c12_e2e_smoke(),
     14: lambda pdf_dir, docx_dir: _c14_logging(pdf_dir),
     15: lambda pdf_dir, docx_dir: _c15_docx(docx_dir),
+    16: lambda pdf_dir, docx_dir: _c16_system(pdf_dir, docx_dir),
 }
 
 
