@@ -290,12 +290,30 @@ def load_docx_documents(data_dir: str) -> list:
 _DROP_CATEGORIES = frozenset({"Header", "Footer", "PageNumber"})
 
 
-def _dedupe_and_drop_furniture(docs: list) -> list:
-    """Drop page furniture (Header/Footer/PageNumber) and exact-duplicate text
-    within each source file. Journal PDFs repeat running headers on every page,
-    which inflates the vector store and hurts MMR diversity.
+def _normalised_hash(text: str) -> str:
+    """Whitespace-collapsed, lowercase hash for near-duplicate detection.
+    Two texts that differ only in whitespace, case, or leading/trailing
+    punctuation-space will produce the same hash and be treated as dupes.
     """
-    seen_per_source: dict[str, set[str]] = {}
+    normalised = re.sub(r"\s+", " ", text.strip().lower())
+    return hashlib.md5(normalised.encode("utf-8")).hexdigest()
+
+
+def _dedupe_and_drop_furniture(docs: list) -> list:
+    """Drop page furniture (Header/Footer/PageNumber) and near-duplicate text
+    ACROSS THE WHOLE CORPUS (not just within each source file).
+
+    R3 fix (2026-07): previously dedupe was per-source with exact-string match,
+    which let a repeated running-header or citation line survive when it
+    appeared verbatim in multiple PDFs. Now:
+      * A single global `seen` set is used (cross-file).
+      * Text is normalised (whitespace-collapsed + lowercased) before hashing,
+        so `"CONFIDENTIAL\n"` and `"confidential"` are treated as the same
+        chunk.
+    Retains category-based furniture removal for elements Unstructured has
+    correctly classified.
+    """
+    seen: set[str] = set()
     kept = []
     for d in docs:
         if d.metadata.get("category") in _DROP_CATEGORIES:
@@ -303,11 +321,10 @@ def _dedupe_and_drop_furniture(docs: list) -> list:
         text = d.page_content.strip()
         if not text:
             continue
-        src = d.metadata.get("source", "")
-        seen = seen_per_source.setdefault(src, set())
-        if text in seen:
+        h = _normalised_hash(text)
+        if h in seen:
             continue
-        seen.add(text)
+        seen.add(h)
         kept.append(d)
     return kept
 
@@ -338,7 +355,7 @@ def _data_fingerprint(data_dir: str) -> str:
     Build a hash of every file's (path, size, mtime) tuple.
     SCHEMA_VERSION bump forces a one-time rebuild when the indexing pipeline changes.
     """
-    SCHEMA_VERSION = "v5.2-docx-loader"
+    SCHEMA_VERSION = "v5.3-normalized-dedupe"
     entries = [f"__schema__:{SCHEMA_VERSION}"]
     for root, _, files in os.walk(data_dir):
         for f in sorted(files):
@@ -350,6 +367,58 @@ def _data_fingerprint(data_dir: str) -> str:
 def get_current_fingerprint(data_dir: str) -> str:
     """Public wrapper to get the directory fingerprint."""
     return _data_fingerprint(data_dir)
+
+
+def check_index_freshness(data_dir: str = DATA_DIR,
+                          chroma_dir: str = CHROMA_DIR) -> dict:
+    """R1 fix (2026-07): return diagnostic info about whether the on-disk
+    vector store is in sync with the current loader code.
+
+    Useful when scripts (tests, watchers, external tools) open Chroma
+    directly without going through ``initialize_rag()`` — those callers skip
+    the SCHEMA_VERSION check and can silently query a stale index.
+
+    Returns a dict with:
+        - is_fresh (bool): True iff stored fingerprint == current fingerprint
+        - stored_fingerprint (str|None): fingerprint saved when index was built
+        - current_fingerprint (str): fingerprint of current corpus + code
+        - chroma_dir_exists (bool)
+        - formats_expected (list[str]): formats the current loaders can produce
+        - recommendation (str): human-readable next step
+    """
+    current_fp = _data_fingerprint(data_dir)
+    stored_fp = None
+    if os.path.exists(FINGERPRINT_F):
+        try:
+            with open(FINGERPRINT_F) as fh:
+                stored_fp = json.load(fh).get("fingerprint")
+        except Exception:
+            stored_fp = None
+
+    chroma_exists = os.path.exists(chroma_dir)
+    is_fresh = (stored_fp is not None
+                and stored_fp == current_fp
+                and chroma_exists)
+
+    if not chroma_exists:
+        rec = "chroma_db missing — run initialize_rag() to build the index"
+    elif stored_fp is None:
+        rec = "index has no fingerprint file — treat as stale, rebuild recommended"
+    elif stored_fp != current_fp:
+        rec = ("index is stale (loader/corpus changed since last build) — "
+               "next initialize_rag() call will rebuild automatically")
+    else:
+        rec = "index is fresh"
+
+    return {
+        "is_fresh": is_fresh,
+        "stored_fingerprint": stored_fp[:16] if stored_fp else None,
+        "current_fingerprint": current_fp[:16],
+        "chroma_dir_exists": chroma_exists,
+        "formats_expected": ["pptx", "docx", "pdf"],
+        "recommendation": rec,
+    }
+
 
 # ── RAG initialisation (cached across all sessions & reruns) ──────────────────
 
