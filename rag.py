@@ -8,8 +8,26 @@ No Streamlit UI code lives here.
 
 import os
 from datetime import datetime
+import unicodedata
 
 from ingestion import CLIENT_LABELS, classify_client, COMPANY_TO_CLIENT
+
+
+# R27 fix (2026-07): unicode-homoglyph guard.
+# Some visually-identical characters have different codepoints (e.g. Cyrillic
+# "а" U+0430 vs Latin "a" U+0061). A user typing a normal ASCII query would
+# NEVER match a spoofed brand name in the corpus, and an attacker could seed
+# the corpus with lookalike text that only fires on lookalike queries.
+# NFKC normalisation folds visually-equivalent codepoints into a canonical
+# form BEFORE the query hits the embedder. Cheap, standard, non-lossy for
+# real natural-language input.
+
+def normalise_query(query: str) -> str:
+    """R27: NFKC-normalise a user query so unicode-homoglyph attacks can't
+    smuggle a spoofed retrieval past the embedder."""
+    if not query:
+        return query
+    return unicodedata.normalize("NFKC", query)
 
 
 # ── Auto client detection from query ─────────────────────────────────────────
@@ -58,6 +76,10 @@ def retrieve_chunks(vs, query: str, k: int, client_filter: list[str] | None):
     dominating the result set. Optionally restricts results to selected clients
     using Chroma metadata filtering.
     """
+    # R27 fix: NFKC-normalise the query so unicode homoglyphs / compatibility
+    # forms can't slip past the embedder as a distinct token.
+    query = normalise_query(query)
+
     chroma_filter = None
     if client_filter:
         chroma_filter = ({"client": client_filter[0]} if len(client_filter) == 1

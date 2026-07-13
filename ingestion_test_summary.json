@@ -1,12 +1,12 @@
 {
-  "run_at": "2026-07-13T18:19:39",
+  "run_at": "2026-07-13T18:37:16",
   "pdf_dir": "C:\\Users\\Aniruddha.Mishra\\Downloads\\RAG-Chatbot\\dummy_data\\PDFs",
   "docx_dir": "C:\\Users\\Aniruddha.Mishra\\Downloads\\RAG-Chatbot\\dummy_data\\DOCX",
   "categories_run": [
     16
   ],
-  "total_tests": 13,
-  "pass": 13,
+  "total_tests": 17,
+  "pass": 17,
   "fail": 0,
   "skip": 0,
   "error": 0,
@@ -15,8 +15,8 @@
   "high_failures": 0,
   "by_category": {
     "System & Edge Cases": {
-      "total": 13,
-      "pass": 13,
+      "total": 17,
+      "pass": 17,
       "fail": 0,
       "skip": 0,
       "error": 0
@@ -33,7 +33,7 @@
     "embedding_latency_p95_ms": 200.0,
     "retrieval_hit_rate": 0.9
   },
-  "avg_duration_s": 2.428,
-  "total_duration_s": 31.57,
+  "avg_duration_s": 2.392,
+  "total_duration_s": 40.66,
   "release_gate": "PASS"
 }

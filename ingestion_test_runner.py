@@ -162,6 +162,8 @@ def _ensure_fixtures() -> dict[str, Path]:
         "wrong_ext":     FIXTURES_DIR / "not_a_pdf.pdf",
         "tiny_valid":    FIXTURES_DIR / "tiny_valid.pdf",
         "not_exist":     FIXTURES_DIR / "does_not_exist.pdf",
+        "encrypted":     FIXTURES_DIR / "encrypted.pdf",
+        "zip_bomb":      FIXTURES_DIR / "zip_bomb.docx",
     }
     if not fx["empty"].exists():
         fx["empty"].write_bytes(b"")
@@ -171,6 +173,26 @@ def _ensure_fixtures() -> dict[str, Path]:
         fx["wrong_ext"].write_bytes(b"This is a plain text file with a .pdf extension.\n" * 20)
     if not fx["tiny_valid"].exists():
         fx["tiny_valid"].write_bytes(_MINIMAL_PDF_BYTES)
+    # R12 fix: synthesise a password-protected PDF via pypdf so FV-007
+    # actually exercises the encrypted-file code path (was skipping before).
+    if not fx["encrypted"].exists():
+        try:
+            from pypdf import PdfReader, PdfWriter
+            import io as _io
+            reader = PdfReader(_io.BytesIO(_MINIMAL_PDF_BYTES))
+            writer = PdfWriter()
+            for page in reader.pages:
+                writer.add_page(page)
+            writer.encrypt(user_password="test", owner_password="test")
+            with open(fx["encrypted"], "wb") as ofh:
+                writer.write(ofh)
+        except Exception:
+            # pypdf missing or minimal PDF unreadable — leave fixture absent;
+            # FV-007 falls back to its skip path.
+            pass
+    # R25 fix: zip-bomb fixture is created ON DEMAND by SYS-014 (small ZIP
+    # with a modest uncompressed payload; SYS-014 passes a tiny limit so
+    # the guard trips predictably without needing a 500 MB file on disk).
     # deliberately leave `not_exist` absent
     return fx
 
@@ -369,20 +391,24 @@ def _c1_file_validation(pdf_dir: Path) -> list[TestRecord]:
                     "Missing file must raise a clear exception",
                     fv006, input_meta={"fixture": "does_not_exist.pdf"}))
 
-    # FV-007 — Password-protected fixture (skipped if not provided)
-    encrypted = FIXTURES_DIR / "encrypted.pdf"
+    # FV-007 — Password-protected PDF (R12 fix: fixture now auto-generated)
+    # unstructured returns 0 elements on encrypted input in fast mode; either
+    # a handled exception OR an empty parse counts as "not a crash".
+    encrypted = fx.get("encrypted") or (FIXTURES_DIR / "encrypted.pdf")
     def fv007():
         if not encrypted.exists():
-            return None, {"reason": "fixture missing",
+            return None, {"reason": "encrypted fixture generation failed",
                           "instruction": f"Drop a password-protected PDF at {encrypted}"}
         try:
             docs, _ = _load_with_unstructured(encrypted)
-            return True, {"docs_returned": len(docs)}
+            return True, {"docs_returned": len(docs),
+                          "note": "encrypted PDF partitioned without crash "
+                                   "(unstructured may return 0 elements)"}
         except Exception as e:
             return True, {"handled_exception": f"{type(e).__name__}: {str(e)[:80]}"}
     out.append(_run("FV-007", 1, "High",
-                    "Password-protected PDF is handled or errors cleanly",
-                    fv007, input_meta={"fixture": "encrypted.pdf (user-supplied)"}))
+                    "Password-protected PDF is handled or errors cleanly (R12)",
+                    fv007, input_meta={"fixture": "encrypted.pdf (auto-generated)"}))
 
     return out
 
@@ -460,6 +486,45 @@ def _c2_performance(pdf_dir: Path) -> list[TestRecord]:
     out.append(_run("PERF-003", 2, "Medium",
                     "Parallel-2 ingestion completes without error",
                     perf003, input_meta={"workers": 2}))
+
+    # PERF-004 — R16 fix: large-file resilience.
+    # Identifies the largest file in the corpus and asserts (a) it parses
+    # without exception and (b) its parse time is within a generous budget.
+    # If NO file exceeds `_LARGE_FILE_THRESHOLD_MB` the test skips with a
+    # clear reason rather than fabricating a fake fixture.
+    _LARGE_FILE_THRESHOLD_MB = 5   # any file above this counts as "large"
+    _LARGE_FILE_BUDGET_S = 120     # parse budget for a large file
+
+    def perf004():
+        candidates = []
+        for p in pdfs:
+            try:
+                size_mb = p.stat().st_size / (1024 * 1024)
+            except OSError:
+                continue
+            if size_mb >= _LARGE_FILE_THRESHOLD_MB:
+                candidates.append((size_mb, p))
+        if not candidates:
+            return None, {"reason": f"no files ≥ {_LARGE_FILE_THRESHOLD_MB} MB in {pdf_dir}",
+                          "threshold_mb": _LARGE_FILE_THRESHOLD_MB}
+        # Test the LARGEST file — most stressful.
+        candidates.sort(reverse=True)
+        size_mb, target = candidates[0]
+        try:
+            _, dt = _load_with_unstructured(target)
+        except Exception as e:
+            return False, {"file": target.name, "size_mb": round(size_mb, 1),
+                           "exception": f"{type(e).__name__}: {str(e)[:80]}"}
+        return dt <= _LARGE_FILE_BUDGET_S, {
+            "largest_file": target.name,
+            "size_mb": round(size_mb, 1),
+            "parse_time_s": round(dt, 2),
+            "budget_s": _LARGE_FILE_BUDGET_S,
+            "chars_per_sec": None,   # left informational
+        }
+    out.append(_run("PERF-004", 2, "High",
+                    "Largest file (≥ 5 MB) parses within 120 s (R16)",
+                    perf004))
 
     return out
 
@@ -1703,6 +1768,113 @@ def _c16_system(pdf_dir: Path, docx_dir: Path) -> list[TestRecord]:
     out.append(_run("SYS-013", 16, "High",
                     "Each format retrievable ≥ 67% for topical queries (R8 balance check)",
                     sys013))
+
+    # SYS-014 — R25 zip-bomb guard actually refuses oversized ZIPs
+    def sys014():
+        try:
+            import importlib
+            ing = importlib.import_module("ingestion")
+        except Exception as e:
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:80]}"}
+        import tempfile
+        import zipfile as _zf
+        # Construct a small "bomb" — 20 MB of NULs. Compresses to ~20 KB.
+        with tempfile.NamedTemporaryFile(suffix=".docx", delete=False) as tf:
+            bomb_path = tf.name
+        try:
+            with _zf.ZipFile(bomb_path, "w", _zf.ZIP_DEFLATED) as z:
+                # Stream in 1 MB chunks so we don't need 20 MB of RAM at once.
+                with z.open("payload.bin", "w") as fh:
+                    chunk = b"\x00" * (1024 * 1024)
+                    for _ in range(20):
+                        fh.write(chunk)
+            # With max_decompressed_mb=5 the 20 MB bomb must be refused.
+            result = ing._check_zip_bomb(bomb_path, max_decompressed_mb=5)
+            # A benign DOCX must still be accepted.
+            benign = ing._check_zip_bomb(
+                str(Path("dummy_data/DOCX/Statement_of_Work_AWS_Migration.docx")),
+                max_decompressed_mb=500)
+            ok = (result["safe"] is False) and (benign["safe"] is True)
+            return ok, {"bomb_refused": not result["safe"],
+                        "bomb_decompressed_mb": result["decompressed_mb"],
+                        "bomb_limit_mb": result["limit_mb"],
+                        "benign_accepted": benign["safe"],
+                        "benign_decompressed_mb": benign["decompressed_mb"]}
+        finally:
+            try:
+                os.unlink(bomb_path)
+            except OSError:
+                pass
+    out.append(_run("SYS-014", 16, "High",
+                    "R25: zip-bomb guard refuses oversized ZIP payloads",
+                    sys014))
+
+    # SYS-015 — R27 NFKC query normalisation
+    def sys015():
+        try:
+            from rag import normalise_query
+        except Exception as e:
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:80]}"}
+        cases = [
+            # (input, expected_after_nfkc)
+            ("café", "café"),                 # NFC already
+            ("cafe\u0301", "café"),           # NFD → NFC
+            ("ＡＢＣ", "ABC"),                # fullwidth → ASCII
+            ("①②③", "123"),                   # circled digits → ASCII
+            ("ﬁrst", "first"),                # ligature ﬁ → fi
+        ]
+        wrong = []
+        for src, want in cases:
+            got = normalise_query(src)
+            if got != want:
+                wrong.append({"input": src, "want": want, "got": got})
+        return len(wrong) == 0, {"cases_checked": len(cases),
+                                  "unexpected": wrong}
+    out.append(_run("SYS-015", 16, "High",
+                    "R27: NFKC query normalisation folds homoglyphs / ligatures",
+                    sys015))
+
+    # SYS-016 — R24 DOCX macro detection returns False on clean fixtures
+    def sys016():
+        try:
+            import importlib
+            ing = importlib.import_module("ingestion")
+        except Exception as e:
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:80]}"}
+        docx_dir = Path("dummy_data/DOCX")
+        if not docx_dir.exists():
+            return None, {"reason": "no DOCX corpus"}
+        results = {}
+        for p in sorted(docx_dir.glob("*.docx")):
+            results[p.name] = ing._docx_has_macros(str(p))
+        # None of our fixtures contain macros; if they ever do, this test
+        # surfaces it so a mentor sees "hey a fixture drifted".
+        macros_found = [n for n, v in results.items() if v]
+        return len(macros_found) == 0, {
+            "scanned": len(results),
+            "with_macros": macros_found,
+            "note": "R24 diagnostic — non-zero here means a fixture contains VBA",
+        }
+    out.append(_run("SYS-016", 16, "Medium",
+                    "R24: DOCX macro scan runs cleanly across the corpus",
+                    sys016))
+
+    # SYS-017 — R21 Chroma version tag is present and readable
+    def sys017():
+        try:
+            import importlib
+            ing = importlib.import_module("ingestion")
+            ver = ing._check_chroma_version_compat(ing.CHROMA_DIR)
+        except Exception as e:
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:80]}"}
+        # `matches` is None only when there's no stored version yet (index
+        # was written by a v5.3-era build). After the next rebuild it should
+        # be True. Both states are "no crash"; the failure mode we're
+        # guarding against is a raised exception.
+        return True, ver
+    out.append(_run("SYS-017", 16, "Medium",
+                    "R21: chromadb version compatibility check runs without error",
+                    sys017))
 
     return out
 

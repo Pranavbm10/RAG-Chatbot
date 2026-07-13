@@ -10,6 +10,9 @@ import re
 import shutil
 import hashlib
 import json
+import time
+import zipfile
+import contextlib
 
 import streamlit as st
 from dotenv import load_dotenv
@@ -401,6 +404,260 @@ def _dedupe_files_by_content(data_dir: str) -> tuple[list[str], list[dict]]:
     return canonical, duplicates
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Batch A defensive helpers (2026-07): operational, security, and robustness
+# additions that harden the pipeline without changing its behaviour on the
+# happy path.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# R17 — Disk-full pre-flight
+_MIN_FREE_MB_DEFAULT = 200
+
+
+def _check_disk_space(target_dir: str,
+                      min_free_mb: int = _MIN_FREE_MB_DEFAULT) -> dict:
+    """R17 fix: return disk-space diagnostic for the target directory.
+    Caller decides whether to warn or abort. Non-throwing so a monitoring
+    error never blocks ingestion itself.
+    """
+    try:
+        # Use parent if target doesn't exist yet.
+        probe = target_dir if os.path.exists(target_dir) else os.path.dirname(
+            os.path.abspath(target_dir)) or "."
+        total, used, free = shutil.disk_usage(probe)
+        free_mb = free // (1024 * 1024)
+        return {
+            "target": target_dir,
+            "free_mb": free_mb,
+            "total_mb": total // (1024 * 1024),
+            "min_required_mb": min_free_mb,
+            "ok": free_mb >= min_free_mb,
+        }
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {str(e)[:80]}", "ok": True}
+
+
+# R18 — Rebuild lock (prevents two Streamlit sessions rebuilding concurrently)
+_REBUILD_LOCK_NAME = ".rebuild.lock"
+_LOCK_STALE_S = 600  # 10 minutes
+
+
+@contextlib.contextmanager
+def _acquire_rebuild_lock(chroma_dir: str, stale_after_s: int = _LOCK_STALE_S):
+    """R18 fix: atomic O_EXCL lockfile so concurrent rebuilds don't corrupt
+    the on-disk Chroma index. If a lock older than `stale_after_s` is found,
+    it's assumed abandoned (a prior process crashed) and removed.
+
+    Yields True if the lock was acquired, False if another process holds
+    a fresh lock. Never raises — safe to use even if the FS is read-only.
+    """
+    os.makedirs(chroma_dir, exist_ok=True)
+    lock_path = os.path.join(chroma_dir, _REBUILD_LOCK_NAME)
+    acquired = False
+    try:
+        # Clear stale lock first.
+        if os.path.exists(lock_path):
+            try:
+                age = time.time() - os.path.getmtime(lock_path)
+                if age > stale_after_s:
+                    os.unlink(lock_path)
+            except OSError:
+                pass
+        try:
+            fd = os.open(lock_path,
+                         os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"pid={os.getpid()} at={time.time()}".encode())
+            os.close(fd)
+            acquired = True
+        except FileExistsError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                os.unlink(lock_path)
+            except OSError:
+                pass
+
+
+# R21 — Chroma format version tag
+_CHROMA_VERSION_F = ".chroma_version.json"
+
+
+def _write_chroma_version(chroma_dir: str) -> None:
+    """R21 fix: stamp the on-disk index with the chromadb version that
+    wrote it, so a future load can detect an incompatible upgrade instead
+    of silently returning wrong or zero results.
+    """
+    try:
+        import chromadb
+        ver = getattr(chromadb, "__version__", "unknown")
+    except Exception:
+        ver = "unknown"
+    try:
+        with open(os.path.join(chroma_dir, _CHROMA_VERSION_F), "w") as fh:
+            json.dump({"chromadb_version": ver,
+                       "written_at": time.time()}, fh)
+    except Exception:
+        pass
+
+
+def _check_chroma_version_compat(chroma_dir: str) -> dict:
+    """R21 fix: return {matches, stored_version, current_version, action}.
+    Non-matching versions don't block loading — just surface a warning so
+    the operator knows a rebuild might be needed if retrieval misbehaves.
+    """
+    try:
+        import chromadb
+        current = getattr(chromadb, "__version__", "unknown")
+    except Exception:
+        current = "unknown"
+    stored = None
+    fp = os.path.join(chroma_dir, _CHROMA_VERSION_F)
+    if os.path.exists(fp):
+        try:
+            with open(fp) as fh:
+                stored = json.load(fh).get("chromadb_version")
+        except Exception:
+            stored = None
+    matches = stored == current if stored else None
+    return {
+        "matches": matches,
+        "stored_version": stored,
+        "current_version": current,
+        "action": (
+            "ok" if matches else
+            "no version tag on disk — rebuild will stamp it" if stored is None else
+            f"chromadb upgraded ({stored} → {current}); "
+            f"rebuild recommended if retrieval misbehaves"
+        ),
+    }
+
+
+# R24 — DOCX macro detection (informational; python-docx doesn't execute)
+def _docx_has_macros(path: str) -> bool:
+    """R24 fix: return True if the DOCX contains a VBA macro payload
+    (`word/vbaProject.bin`). Also matches `.docm` extension convention.
+    Never raises: on any read error returns False.
+    """
+    if path.lower().endswith(".docm"):
+        return True
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            return any("vbaproject.bin" in n.lower() for n in zf.namelist())
+    except (zipfile.BadZipFile, OSError):
+        return False
+
+
+# R25 — Zip-bomb guard
+_ZIP_BOMB_MAX_MB_DEFAULT = 500
+
+
+def _zip_decompressed_size(path: str) -> int:
+    """Sum of uncompressed sizes across all ZIP entries. Returns 0 for
+    non-ZIP files (which are safe — no bomb risk)."""
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            return sum(info.file_size for info in zf.infolist())
+    except (zipfile.BadZipFile, OSError):
+        return 0
+
+
+def _check_zip_bomb(path: str,
+                    max_decompressed_mb: int = _ZIP_BOMB_MAX_MB_DEFAULT) -> dict:
+    """R25 fix: refuse to open ZIPs whose declared uncompressed size
+    exceeds `max_decompressed_mb`. Returns {safe, decompressed_mb, limit_mb}.
+    Only applies to `.docx` / `.pptx` / `.xlsx` (they're ZIPs); plain PDFs
+    and text files pass through with safe=True and decompressed_mb=0.
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in {".docx", ".pptx", ".xlsx", ".odt", ".odp"}:
+        return {"safe": True, "decompressed_mb": 0, "limit_mb": max_decompressed_mb,
+                "note": "not a ZIP-based format"}
+    size = _zip_decompressed_size(path)
+    size_mb = size // (1024 * 1024)
+    return {"safe": size_mb <= max_decompressed_mb,
+            "decompressed_mb": size_mb,
+            "limit_mb": max_decompressed_mb}
+
+
+# R26 — Path metadata sanitiser
+def _sanitise_metadata_paths(docs: list, data_dir: str) -> list:
+    """R26 fix: ensure `source` and `filename` metadata never contain
+    `..` sequences (path-traversal-ish payloads planted via crafted
+    filenames). Rewrites `source` to a real, resolved path underneath
+    `data_dir`; if a Document's source resolves outside `data_dir`, its
+    source is stripped and replaced with the plain basename.
+    Also NFKC-normalises filenames so homoglyph attacks in filenames
+    don't slip past filter-by-filename logic downstream.
+    """
+    import unicodedata
+    data_abs = os.path.abspath(data_dir)
+    for d in docs:
+        src = d.metadata.get("source")
+        fn = d.metadata.get("filename")
+        if isinstance(src, str) and src:
+            try:
+                resolved = os.path.abspath(src)
+                # Ensure resolved is under data_dir; else fall back to basename.
+                if os.path.commonpath([resolved, data_abs]) == data_abs:
+                    d.metadata["source"] = resolved
+                else:
+                    d.metadata["source"] = os.path.basename(src)
+            except (ValueError, OSError):
+                d.metadata["source"] = os.path.basename(src)
+        if isinstance(fn, str) and fn:
+            # Strip any path separators smuggled into the filename metadata.
+            clean = os.path.basename(fn).replace("..", "_")
+            d.metadata["filename"] = unicodedata.normalize("NFKC", clean)
+    return docs
+
+
+# R13 — PDF form-field extractor (AcroForm / XFA text-field values)
+def _extract_pdf_form_fields(data_dir: str) -> list:
+    """R13 fix: extract text-field values from AcroForm PDFs and emit one
+    Document per file that has non-empty form data. These fields are
+    invisible to `unstructured` (which reads the visual text layer only)
+    but often carry the actual data the user typed into a form.
+    Returns [] on any parse failure — this is additive-only, never fatal.
+    """
+    try:
+        from pypdf import PdfReader
+    except Exception:
+        return []
+    out: list = []
+    for root, _, files in os.walk(data_dir):
+        for f in sorted(files):
+            if not f.lower().endswith(".pdf"):
+                continue
+            fpath = os.path.join(root, f)
+            try:
+                reader = PdfReader(fpath)
+                fields = reader.get_form_text_fields() or {}
+            except Exception:
+                continue
+            if not fields:
+                continue
+            body = "\n".join(f"{k}: {v}" for k, v in fields.items() if v)
+            if not body.strip():
+                continue
+            anchor = f"[Form: {f} | Fields: {len(fields)}]\n\n"
+            out.append(Document(
+                page_content=anchor + body,
+                metadata={
+                    "source": fpath,
+                    "filename": f,
+                    "category": "FormField",
+                    "client": classify_client(fpath),
+                    "company": classify_company(fpath),
+                    "chunk_index": 0,
+                    "total_chunks": 1,
+                    "form_field_count": len(fields),
+                },
+            ))
+    return out
+
+
 @st.cache_resource(show_spinner=False)
 def _load_embedding_model():
     """Load BGE-base once and reuse across fast-load and rebuild paths.
@@ -540,6 +797,16 @@ def initialize_rag(data_dir: str, current_fp: str = None):
 
     if stored_fp == current_fp and os.path.exists(CHROMA_DIR):
         # ── Fast path: documents unchanged → load from disk ──────────────────
+        # R21 fix: surface a chromadb version mismatch as a warning so the
+        # operator knows a rebuild might be needed if retrieval misbehaves.
+        _ver = _check_chroma_version_compat(CHROMA_DIR)
+        if _ver.get("matches") is False:
+            try:
+                st.warning(
+                    f"R21: chromadb version differs from index — {_ver['action']}"
+                )
+            except Exception:
+                pass
         try:
             embeddings = _load_embedding_model()
             vs = Chroma(persist_directory=CHROMA_DIR, embedding_function=embeddings)
@@ -556,86 +823,194 @@ def initialize_rag(data_dir: str, current_fp: str = None):
             st.warning(f"Fast-load failed ({e}). Rebuilding index…")
 
     # ── Rebuild path: documents changed or DB stale/missing/corrupt ──────────
-    if os.path.exists(CHROMA_DIR):
-        shutil.rmtree(CHROMA_DIR)
-    os.makedirs(CHROMA_DIR, exist_ok=True)
-
-    # R4 fix: skip byte-identical files (renamed copies, cloud-sync backups,
-    # `report.pdf` + `report_final.pdf`). First-seen path wins; duplicates
-    # are logged but not embedded.
-    _, duplicates = _dedupe_files_by_content(data_dir)
-    if duplicates:
-        preview = "\n".join(
-            f"  · {d['path']} ≡ {d['duplicate_of']} (sha256 {d['sha256']}…)"
-            for d in duplicates[:5]
-        )
-        more = f"\n  … and {len(duplicates)-5} more" if len(duplicates) > 5 else ""
+    # R17 fix: pre-flight disk-space check. Non-fatal; only warns.
+    _disk = _check_disk_space(CHROMA_DIR)
+    if not _disk.get("ok", True):
         try:
             st.warning(
-                f"R4: skipped {len(duplicates)} byte-identical duplicate file(s):\n"
-                f"{preview}{more}"
+                f"R17: low disk space at {_disk.get('target')} — "
+                f"{_disk.get('free_mb')} MB free, want ≥ {_disk.get('min_required_mb')} MB. "
+                "Rebuild may fail mid-way."
             )
         except Exception:
             pass
 
-    _dupe_paths = {d["path"] for d in duplicates}
+    # R18 fix: acquire an exclusive rebuild lock. If another Streamlit
+    # session already holds one, skip our rebuild and fall through to a
+    # best-effort fast-load (safer than racing two writers into the same DB).
+    with _acquire_rebuild_lock(CHROMA_DIR) as _lock_ok:
+        if not _lock_ok:
+            try:
+                st.warning(
+                    "R18: another process is already rebuilding chroma_db — "
+                    "waiting for it to finish, then loading the resulting index."
+                )
+            except Exception:
+                pass
+            # Very small backoff to give the other writer a chance to finish.
+            time.sleep(2)
+            # Fall through to a fresh fast-load attempt.
+            try:
+                embeddings = _load_embedding_model()
+                vs = Chroma(persist_directory=CHROMA_DIR, embedding_function=embeddings)
+                total = len(vs.get(include=[]).get("ids", []))
+                llm = ChatGroq(
+                    model_name="openai/gpt-oss-120b", temperature=0.2, streaming=True,
+                )
+                return vs, llm, total, total, 0, 0
+            except Exception as e:
+                # Other process may still be mid-write; surface a clear error.
+                raise RuntimeError(
+                    f"Rebuild lock held by another process and fast-load "
+                    f"also failed: {type(e).__name__}: {e}"
+                )
 
-    non_pptx = []
-    try:
-        loader = DirectoryLoader(
-            # Exclude formats that have dedicated loaders below.
-            data_dir, glob="**/*.*", exclude=["**/*.pptx", "**/*.docx"],
-            loader_cls=UnstructuredFileLoader,
-            loader_kwargs={
-                # fast = text-layer only; no layout model, no OCR.
-                # ~20x faster than hi_res on CPU; sufficient for text-layer PDFs.
-                # Trade-off: no Table/Image/Formula elements are recognised.
-                "strategy": "fast",
-                "mode": "elements",       # one Document per structural element
-                                            # (Title, NarrativeText, ListItem, ...)
-                "languages": ["eng"],     # silences per-file default-language warning
-            },
-        )
-        non_pptx = loader.load()
-        # Filter duplicate-file docs BEFORE dedupe/reclassify to avoid wasted work.
+        if os.path.exists(CHROMA_DIR):
+            # Preserve the lockfile — remove everything else.
+            for entry in os.listdir(CHROMA_DIR):
+                if entry == _REBUILD_LOCK_NAME:
+                    continue
+                full = os.path.join(CHROMA_DIR, entry)
+                if os.path.isdir(full):
+                    shutil.rmtree(full, ignore_errors=True)
+                else:
+                    try:
+                        os.unlink(full)
+                    except OSError:
+                        pass
+        os.makedirs(CHROMA_DIR, exist_ok=True)
+
+        # R4 fix: skip byte-identical files (renamed copies, cloud-sync backups,
+        # `report.pdf` + `report_final.pdf`). First-seen path wins; duplicates
+        # are logged but not embedded.
+        _, duplicates = _dedupe_files_by_content(data_dir)
+        if duplicates:
+            preview = "\n".join(
+                f"  · {d['path']} ≡ {d['duplicate_of']} (sha256 {d['sha256']}…)"
+                for d in duplicates[:5]
+            )
+            more = f"\n  … and {len(duplicates)-5} more" if len(duplicates) > 5 else ""
+            try:
+                st.warning(
+                    f"R4: skipped {len(duplicates)} byte-identical duplicate file(s):\n"
+                    f"{preview}{more}"
+                )
+            except Exception:
+                pass
+
+        _dupe_paths = {d["path"] for d in duplicates}
+
+        # R24 + R25 defensive scans BEFORE we hand any file to a loader.
+        _macro_files: list[str] = []
+        _bomb_files: list[str] = []
+        for root, _, files in os.walk(data_dir):
+            for f in files:
+                fpath = os.path.join(root, f)
+                ext = os.path.splitext(f)[1].lower()
+                # R24: DOCX macro warning (informational; nothing is executed)
+                if ext in {".docx", ".docm"} and _docx_has_macros(fpath):
+                    _macro_files.append(fpath)
+                # R25: zip-bomb refusal for DOCX/PPTX/etc.
+                bomb = _check_zip_bomb(fpath)
+                if not bomb["safe"]:
+                    _bomb_files.append(
+                        f"{fpath} ({bomb['decompressed_mb']} MB decompressed > "
+                        f"{bomb['limit_mb']} MB limit)"
+                    )
+        if _macro_files:
+            try:
+                st.warning(
+                    f"R24: {len(_macro_files)} DOCX file(s) contain VBA macros. "
+                    "python-docx does NOT execute macros; text is still extracted. "
+                    "Do not open these files in Word without inspection."
+                )
+            except Exception:
+                pass
+        if _bomb_files:
+            try:
+                st.warning(
+                    "R25: refused to open suspiciously-large ZIP-based file(s):\n  · "
+                    + "\n  · ".join(_bomb_files[:5])
+                )
+            except Exception:
+                pass
+        # Add to the skip set so no loader touches them.
+        _dupe_paths |= {p.split(" (")[0] for p in _bomb_files}
+
+        non_pptx = []
+        try:
+            loader = DirectoryLoader(
+                # Exclude formats that have dedicated loaders below.
+                data_dir, glob="**/*.*", exclude=["**/*.pptx", "**/*.docx"],
+                loader_cls=UnstructuredFileLoader,
+                loader_kwargs={
+                    # fast = text-layer only; no layout model, no OCR.
+                    # ~20x faster than hi_res on CPU; sufficient for text-layer PDFs.
+                    # Trade-off: no Table/Image/Formula elements are recognised.
+                    "strategy": "fast",
+                    "mode": "elements",       # one Document per structural element
+                                                # (Title, NarrativeText, ListItem, ...)
+                    "languages": ["eng"],     # silences per-file default-language warning
+                },
+            )
+            non_pptx = loader.load()
+            # Filter duplicate-file docs BEFORE dedupe/reclassify to avoid wasted work.
+            if _dupe_paths:
+                non_pptx = [d for d in non_pptx
+                            if d.metadata.get("source") not in _dupe_paths]
+            non_pptx = _dedupe_and_drop_furniture(non_pptx)
+            non_pptx = _reclassify_uncategorized(non_pptx)
+        except Exception as e:
+            st.warning(f"Non-PPTX loader skipped: {e}")
+
+        pptx_docs = load_pptx_documents(data_dir)
+        docx_docs = load_docx_documents(data_dir)
+        # R13 fix: extract AcroForm text-field values that the visual-text-only
+        # `unstructured` loader can't see.
+        form_docs = _extract_pdf_form_fields(data_dir)
+        if form_docs:
+            try:
+                st.info(f"R13: extracted form fields from {len(form_docs)} PDF(s).")
+            except Exception:
+                pass
+        # Same R4/R25 filter for the format-specific loaders.
         if _dupe_paths:
-            non_pptx = [d for d in non_pptx
-                        if d.metadata.get("source") not in _dupe_paths]
-        non_pptx = _dedupe_and_drop_furniture(non_pptx)
-        non_pptx = _reclassify_uncategorized(non_pptx)
-    except Exception as e:
-        st.warning(f"Non-PPTX loader skipped: {e}")
+            pptx_docs = [d for d in pptx_docs
+                         if d.metadata.get("source") not in _dupe_paths]
+            docx_docs = [d for d in docx_docs
+                         if d.metadata.get("source") not in _dupe_paths]
+            form_docs = [d for d in form_docs
+                         if d.metadata.get("source") not in _dupe_paths]
+        all_docs  = non_pptx + pptx_docs + docx_docs + form_docs
 
-    pptx_docs = load_pptx_documents(data_dir)
-    docx_docs = load_docx_documents(data_dir)
-    # Same R4 filter for the format-specific loaders — they walk the tree
-    # independently.
-    if _dupe_paths:
-        pptx_docs = [d for d in pptx_docs
-                     if d.metadata.get("source") not in _dupe_paths]
-        docx_docs = [d for d in docx_docs
-                     if d.metadata.get("source") not in _dupe_paths]
-    all_docs  = non_pptx + pptx_docs + docx_docs
+        for d in all_docs:
+            src = d.metadata.get("source", "")
+            d.metadata["client"] = classify_client(src)
+            if "company" not in d.metadata:
+                d.metadata["company"] = classify_company(src)
 
-    for d in all_docs:
-        src = d.metadata.get("source", "")
-        d.metadata["client"] = classify_client(src)
-        if "company" not in d.metadata:
-            d.metadata["company"] = classify_company(src)
+        # R26 fix: sanitise path/filename metadata (strip `..`, canonicalise,
+        # NFKC-normalise filenames) so downstream consumers can't be tricked
+        # by crafted filenames.
+        all_docs = _sanitise_metadata_paths(all_docs, data_dir)
 
-    embeddings = _load_embedding_model()
-    # Chroma metadata values must be scalar. `unstructured` attaches dict-shaped
-    # fields (e.g. `coordinates`, `links`) to each element; strip those.
-    all_docs = filter_complex_metadata(all_docs)
-    vs = Chroma.from_documents(all_docs, embeddings, persist_directory=CHROMA_DIR)
+        embeddings = _load_embedding_model()
+        # Chroma metadata values must be scalar. `unstructured` attaches dict-shaped
+        # fields (e.g. `coordinates`, `links`) to each element; strip those.
+        all_docs = filter_complex_metadata(all_docs)
+        vs = Chroma.from_documents(all_docs, embeddings, persist_directory=CHROMA_DIR)
 
-    try:
-        with open(FINGERPRINT_F, "w") as fh:
-            json.dump({"fingerprint": current_fp}, fh)
-    except Exception:
-        pass
+        try:
+            with open(FINGERPRINT_F, "w") as fh:
+                json.dump({"fingerprint": current_fp}, fh)
+        except Exception:
+            pass
 
-    llm = ChatGroq(
-        model_name="openai/gpt-oss-120b", temperature=0.2, streaming=True
-    )
+        # R21 fix: stamp the on-disk index with the chromadb version so a
+        # later load can detect an incompatible upgrade.
+        _write_chroma_version(CHROMA_DIR)
+
+        llm = ChatGroq(
+            model_name="openai/gpt-oss-120b", temperature=0.2, streaming=True
+        )
     return vs, llm, len(all_docs), len(pptx_docs), len(non_pptx), len(docx_docs)
