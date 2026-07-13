@@ -211,6 +211,25 @@ def stress_micro_elements():
     d.save(OUT_DIR / "stress_10_micro_elements.docx")
 
 
+# ── Stress 11: Unicode / emoji / RTL FILENAME + content (R10 fix) ────────────
+# The unicode-multilang fixture above tests unicode CONTENT. This fixture
+# tests unicode FILENAMES — a separate failure mode (path handling, filesystem
+# encoding, metadata round-trip). Filename mixes emoji, Arabic (RTL), Chinese,
+# and Hindi.
+def stress_unicode_filename():
+    d = Document()
+    d.add_heading("Stress 11 — Unicode Filename Round-Trip", 0)
+    _para(d, "This file's NAME contains emoji + Arabic + CJK + Hindi. "
+              "If it survives ingestion and appears in the vector store's "
+              "metadata under 'filename', the pipeline handles unicode paths "
+              "correctly on this OS + filesystem.")
+    _para(d, "Body content is deliberately identifiable so retrieval can be "
+              "attributed: unicode-filename round-trip probe alpha bravo charlie.")
+    # Cross-platform safe unicode filename: NFKC-normalised, no reserved chars.
+    name = "stress_11_📄_مرحبا_你好_नमस्ते.docx"
+    d.save(OUT_DIR / name)
+
+
 if __name__ == "__main__":
     generators = [
         stress_giant_narrative,
@@ -223,6 +242,7 @@ if __name__ == "__main__":
         stress_repeat_headers,
         stress_mixed_dense,
         stress_micro_elements,
+        stress_unicode_filename,
     ]
     for g in generators:
         g()

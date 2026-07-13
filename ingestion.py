@@ -329,6 +329,78 @@ def _dedupe_and_drop_furniture(docs: list) -> list:
     return kept
 
 
+# R6 fix (2026-07): reclassify UncategorizedText that looks like ordinary
+# body prose. On the DOCX stress corpus 16.5% of elements came out as
+# UncategorizedText — same failure mode as PDF SE-004. Reclassifying gives
+# downstream code (retrieval filters, category-aware ranking, dashboards) a
+# more useful signal.
+_SENTENCE_ENDINGS = tuple(".!?…)")
+
+
+def _reclassify_uncategorized(docs: list) -> list:
+    """Promote 'UncategorizedText' elements to 'NarrativeText' when they look
+    like ordinary body prose: length >= 40 chars, starts with a capital letter
+    or digit, ends with sentence-terminating punctuation. Mutates metadata
+    in-place; returns the same list for convenience.
+    Also records the original category under 'category_original' for auditability.
+    """
+    promoted = 0
+    for d in docs:
+        cat = d.metadata.get("category")
+        if cat != "UncategorizedText":
+            continue
+        text = d.page_content.strip()
+        if len(text) < 40:
+            continue
+        first = text[0]
+        if not (first.isupper() or first.isdigit()):
+            continue
+        if not text.endswith(_SENTENCE_ENDINGS):
+            continue
+        d.metadata["category_original"] = "UncategorizedText"
+        d.metadata["category"] = "NarrativeText"
+        promoted += 1
+    if promoted:
+        # Streamlit context may be absent (headless / tests); guard silently.
+        try:
+            st.info(f"Reclassified {promoted} UncategorizedText → NarrativeText")
+        except Exception:
+            pass
+    return docs
+
+
+def _dedupe_files_by_content(data_dir: str) -> tuple[list[str], list[dict]]:
+    """R4 fix (2026-07): walk `data_dir`, compute SHA256 per file, return
+    (canonical_paths, duplicate_report). The first-seen path for each
+    SHA256 is canonical; later paths are recorded as duplicates and NOT
+    passed to loaders. Prevents byte-identical files (renamed copies,
+    cloud-sync backups, `report.pdf` + `report_final.pdf`) from being
+    ingested and embedded twice.
+    """
+    seen_hashes: dict[str, str] = {}   # sha256 -> canonical path
+    canonical: list[str] = []
+    duplicates: list[dict] = []
+    for root, _, files in os.walk(data_dir):
+        for f in sorted(files):
+            fp = os.path.join(root, f)
+            try:
+                digest = _sha256_of_file(fp)
+            except OSError:
+                # Unreadable file — include so downstream handles it, don't dedup.
+                canonical.append(fp)
+                continue
+            if digest in seen_hashes:
+                duplicates.append({
+                    "path": fp,
+                    "duplicate_of": seen_hashes[digest],
+                    "sha256": digest[:16],
+                })
+            else:
+                seen_hashes[digest] = fp
+                canonical.append(fp)
+    return canonical, duplicates
+
+
 @st.cache_resource(show_spinner=False)
 def _load_embedding_model():
     """Load BGE-base once and reuse across fast-load and rebuild paths.
@@ -350,18 +422,49 @@ def _load_embedding_model():
 
 # ── Fingerprinting ────────────────────────────────────────────────────────────
 
+def _sha256_of_file(path: str, _cache: dict = {}) -> str:
+    """Return SHA256 hex of the file's bytes. In-memory cache prevents
+    re-reading the same file twice within a single ingestion pass
+    (fingerprint step + dedup step both need it).
+    Cache is keyed on (path, size, mtime) so an in-place edit invalidates it.
+    """
+    stat = os.stat(path)
+    key = (path, stat.st_size, stat.st_mtime)
+    if key in _cache:
+        return _cache[key]
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    digest = h.hexdigest()
+    _cache[key] = digest
+    return digest
+
+
 def _data_fingerprint(data_dir: str) -> str:
     """
-    Build a hash of every file's (path, size, mtime) tuple.
+    Build a hash of every file's (path, size, sha256) tuple.
     SCHEMA_VERSION bump forces a one-time rebuild when the indexing pipeline changes.
+
+    R5 fix (2026-07): switched from mtime to SHA256 of file bytes. mtime
+    changes on antivirus scans, backup-tool touches, and cloud-sync stat
+    updates — which used to trigger a full rebuild even when content was
+    identical. Content-hashing is O(bytes) but the result is stable across
+    those false triggers.
     """
-    SCHEMA_VERSION = "v5.3-normalized-dedupe"
+    SCHEMA_VERSION = "v5.4-content-hash-fp"
     entries = [f"__schema__:{SCHEMA_VERSION}"]
     for root, _, files in os.walk(data_dir):
         for f in sorted(files):
             fp = os.path.join(root, f)
+            try:
+                digest = _sha256_of_file(fp)
+            except OSError:
+                # File disappeared / permission denied between walk and read.
+                # Fall back to size only so the fingerprint still changes.
+                digest = "unreadable"
             stat = os.stat(fp)
-            entries.append(f"{fp}:{stat.st_size}:{stat.st_mtime}")
+            entries.append(f"{fp}:{stat.st_size}:{digest}")
     return hashlib.md5("\n".join(entries).encode()).hexdigest()
 
 def get_current_fingerprint(data_dir: str) -> str:
@@ -457,6 +560,26 @@ def initialize_rag(data_dir: str, current_fp: str = None):
         shutil.rmtree(CHROMA_DIR)
     os.makedirs(CHROMA_DIR, exist_ok=True)
 
+    # R4 fix: skip byte-identical files (renamed copies, cloud-sync backups,
+    # `report.pdf` + `report_final.pdf`). First-seen path wins; duplicates
+    # are logged but not embedded.
+    _, duplicates = _dedupe_files_by_content(data_dir)
+    if duplicates:
+        preview = "\n".join(
+            f"  · {d['path']} ≡ {d['duplicate_of']} (sha256 {d['sha256']}…)"
+            for d in duplicates[:5]
+        )
+        more = f"\n  … and {len(duplicates)-5} more" if len(duplicates) > 5 else ""
+        try:
+            st.warning(
+                f"R4: skipped {len(duplicates)} byte-identical duplicate file(s):\n"
+                f"{preview}{more}"
+            )
+        except Exception:
+            pass
+
+    _dupe_paths = {d["path"] for d in duplicates}
+
     non_pptx = []
     try:
         loader = DirectoryLoader(
@@ -474,12 +597,24 @@ def initialize_rag(data_dir: str, current_fp: str = None):
             },
         )
         non_pptx = loader.load()
+        # Filter duplicate-file docs BEFORE dedupe/reclassify to avoid wasted work.
+        if _dupe_paths:
+            non_pptx = [d for d in non_pptx
+                        if d.metadata.get("source") not in _dupe_paths]
         non_pptx = _dedupe_and_drop_furniture(non_pptx)
+        non_pptx = _reclassify_uncategorized(non_pptx)
     except Exception as e:
         st.warning(f"Non-PPTX loader skipped: {e}")
 
     pptx_docs = load_pptx_documents(data_dir)
     docx_docs = load_docx_documents(data_dir)
+    # Same R4 filter for the format-specific loaders — they walk the tree
+    # independently.
+    if _dupe_paths:
+        pptx_docs = [d for d in pptx_docs
+                     if d.metadata.get("source") not in _dupe_paths]
+        docx_docs = [d for d in docx_docs
+                     if d.metadata.get("source") not in _dupe_paths]
     all_docs  = non_pptx + pptx_docs + docx_docs
 
     for d in all_docs:

@@ -67,6 +67,12 @@ FIXTURES_DIR  = Path("./test_fixtures")
 DEFAULT_PDF_DIR = Path("./dummy_data/PDFs")
 DEFAULT_DOCX_DIR = Path("./dummy_data/DOCX")
 
+# R9 fix (2026-07): module-scope cache for the shared embedding model + Chroma
+# handle used across all SYS-006..013 tests. Populated lazily on first use.
+_CACHED_VS = None
+_CACHED_EMB = None
+_CACHED_ERR: str | None = None
+
 # ── Test record ───────────────────────────────────────────────────────────────
 
 @dataclass
@@ -1204,19 +1210,49 @@ def _c15_docx(docx_dir: Path) -> list[TestRecord]:
                     "Zero empty chunks reach the vector store from DOCX",
                     dx007))
 
-    # DX-008 — Duplicate chunk rate ≤ 10% (same contract as PDF CV-003)
+    # DX-008 — Duplicate chunk rate (raw + production-representative)
+    # R7 fix (2026-07): mirror PDF CV-003 — report BOTH the raw-parser rate
+    # (informational: what the loader emits before dedupe) and the
+    # post-production rate (what actually enters the vector store, i.e. what
+    # `_dedupe_and_drop_furniture` + `_reclassify_uncategorized` produce).
+    # Only the production rate is gated against the contract.
     def dx008():
         if not all_elements:
             return None, {"reason": "no elements extracted"}
-        texts = [d.page_content for d in all_elements]
-        exact_dup = len(texts) - len(set(texts))
-        rate = exact_dup / len(texts) if texts else 0
-        ok = rate <= THRESHOLDS["duplicate_chunk_rate_max"]
-        return ok, {"exact_duplicates": exact_dup, "total": len(texts),
-                    "dup_rate": round(rate, 4),
-                    "max_allowed": THRESHOLDS["duplicate_chunk_rate_max"]}
+        raw_texts = [d.page_content for d in all_elements]
+        raw_dup = len(raw_texts) - len(set(raw_texts))
+        raw_rate = raw_dup / len(raw_texts) if raw_texts else 0
+
+        # Feed the same corpus through the production dedupe step so the test
+        # measures what actually reaches Chroma.
+        try:
+            import importlib
+            ing = importlib.import_module("ingestion")
+            deduped = ing._dedupe_and_drop_furniture(list(all_elements))
+            prod_texts = [d.page_content for d in deduped]
+            prod_dup = len(prod_texts) - len(set(prod_texts))
+            prod_rate = prod_dup / len(prod_texts) if prod_texts else 0
+        except Exception as e:
+            return False, {"exception": f"{type(e).__name__}: {str(e)[:80]}"}
+
+        ok = prod_rate <= THRESHOLDS["duplicate_chunk_rate_max"]
+        return ok, {
+            "raw_parser_output": {
+                "total": len(raw_texts),
+                "exact_duplicates": raw_dup,
+                "dup_rate": round(raw_rate, 4),
+            },
+            "post_dedupe_production": {
+                "total": len(prod_texts),
+                "exact_duplicates": prod_dup,
+                "dup_rate": round(prod_rate, 4),
+                "elements_dropped": len(raw_texts) - len(prod_texts),
+            },
+            "max_allowed": THRESHOLDS["duplicate_chunk_rate_max"],
+            "note": "R7 fix: measures post-dedupe rate (what actually enters Chroma)",
+        }
     out.append(_run("DX-008", 15, "High",
-                    "DOCX duplicate chunk rate within bound",
+                    "DOCX duplicate chunk rate within bound (post-dedupe, production-representative)",
                     dx008))
 
     # DX-009 — Required metadata present on every chunk
@@ -1404,15 +1440,24 @@ def _c16_system(pdf_dir: Path, docx_dir: Path) -> list[TestRecord]:
                     sys005))
 
     # ── Vector-store & query robustness (skips if chroma_db missing) ─────────
+    # R9 fix (2026-07): cache the embedder + Chroma handle at MODULE scope.
+    # Previously every SYS-006..012 test loaded a fresh HuggingFaceBgeEmbeddings
+    # (~2s each × 7 tests = ~14s wasted per suite run). Now the model loads
+    # once per process and is reused across every SYS test.
     def _try_load_vs():
+        global _CACHED_VS, _CACHED_EMB, _CACHED_ERR
+        if _CACHED_VS is not None or _CACHED_ERR is not None:
+            return _CACHED_VS, _CACHED_EMB, _CACHED_ERR
         try:
             from ingestion import CHROMA_DIR
             from langchain_community.embeddings import HuggingFaceBgeEmbeddings
             from langchain_community.vectorstores import Chroma
         except Exception:
-            return None, None, "import_failed"
+            _CACHED_ERR = "import_failed"
+            return None, None, _CACHED_ERR
         if not Path(CHROMA_DIR).exists():
-            return None, None, "chroma_dir_missing"
+            _CACHED_ERR = "chroma_dir_missing"
+            return None, None, _CACHED_ERR
         try:
             emb = HuggingFaceBgeEmbeddings(
                 model_name="BAAI/bge-base-en-v1.5",
@@ -1421,9 +1466,12 @@ def _c16_system(pdf_dir: Path, docx_dir: Path) -> list[TestRecord]:
                 query_instruction="Represent this sentence for searching relevant passages: ",
             )
             vs = Chroma(persist_directory=CHROMA_DIR, embedding_function=emb)
+            _CACHED_VS = vs
+            _CACHED_EMB = emb
             return vs, emb, None
         except Exception as e:
-            return None, None, f"{type(e).__name__}: {str(e)[:80]}"
+            _CACHED_ERR = f"{type(e).__name__}: {str(e)[:80]}"
+            return None, None, _CACHED_ERR
 
     # SYS-006 — Metadata invariant: all indexed metadata values are scalar
     def sys006():
@@ -1580,6 +1628,81 @@ def _c16_system(pdf_dir: Path, docx_dir: Path) -> list[TestRecord]:
     out.append(_run("SYS-012", 16, "High",
                     "Filenames with spaces / unicode round-trip through the pipeline",
                     sys012))
+
+    # SYS-013 — Per-format retrieval balance (R8 diagnostic)
+    # An index dominated by one format (e.g. PDF 86 % of chunks) can bias
+    # dense retrieval so that format-specific queries never surface chunks
+    # from the minority formats. This test issues topical queries known to
+    # target each format's content and asserts each format is retrievable
+    # in isolation. Failing here signals a need for reranking or per-format
+    # retrieval quotas.
+    def sys013():
+        vs, _, err = _try_load_vs()
+        if vs is None:
+            return None, {"reason": err or "vs missing"}
+        # Queries deliberately worded to match content that exists ONLY in
+        # each format's fixtures. If the index has good format balance each
+        # query returns a chunk from its target format in top-5.
+        by_format = {
+            "docx": [
+                "Statement of Work AWS cloud migration scope deliverables",
+                "Azure OpenAI enterprise rollout private endpoint architecture",
+                "long bullet list migration checklist item covering account setup",
+            ],
+            "pptx": [
+                "Amazon Bedrock custom knowledge bases Project Nexus",
+                "Azure Digital Twins flagship retail Project Mirror",
+                "Apple Silicon deployment framework Modern Workspace",
+            ],
+            "pdf": [
+                "Agentic RAG planning orchestration retrieval",
+                "Graph RAG knowledge graph construction",
+                "retrieval augmented generation enhanced PDF structure recognition",
+            ],
+        }
+        per_format = {}
+        hits_total = 0
+        queries_total = 0
+        for fmt, queries in by_format.items():
+            fmt_hits = 0
+            for q in queries:
+                try:
+                    docs = vs.similarity_search(q, k=5)
+                except Exception as e:
+                    per_format.setdefault(fmt, []).append(
+                        {"query": q, "error": f"{type(e).__name__}"})
+                    continue
+                got = any((d.metadata.get("filename", "") or "").lower().endswith(f".{fmt}")
+                           for d in docs)
+                if got:
+                    fmt_hits += 1
+                per_format.setdefault(fmt, []).append({
+                    "query": q,
+                    "top1_file": docs[0].metadata.get("filename", "") if docs else "",
+                    "target_format_in_top5": got,
+                })
+            per_format[fmt + "_hit_rate"] = round(fmt_hits / len(queries), 3)
+            hits_total += fmt_hits
+            queries_total += len(queries)
+        overall = hits_total / queries_total if queries_total else 0
+        # Each format must be retrievable at least 2/3 of the time when a
+        # topical query is asked. Below that suggests severe format bias.
+        per_format_rates = [v for k, v in per_format.items()
+                            if k.endswith("_hit_rate")]
+        min_rate = min(per_format_rates) if per_format_rates else 0
+        ok = min_rate >= 0.67
+        return ok, {"overall_hit_rate": round(overall, 3),
+                    "min_per_format_hit_rate": round(min_rate, 3),
+                    "per_format_hit_rates": {
+                        fmt: per_format[fmt + "_hit_rate"] for fmt in by_format
+                    },
+                    "budget_min_per_format": 0.67,
+                    "per_query": {fmt: per_format[fmt] for fmt in by_format},
+                    "note": "R8 diagnostic — a failing format indicates retrieval bias; "
+                             "consider cross-encoder rerank or per-format quotas"}
+    out.append(_run("SYS-013", 16, "High",
+                    "Each format retrievable ≥ 67% for topical queries (R8 balance check)",
+                    sys013))
 
     return out
 
